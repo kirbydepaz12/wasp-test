@@ -296,9 +296,13 @@ export async function telemetryFeed(env,url) {
     WHERE e.seq>? ORDER BY e.seq LIMIT ?`).bind(cursor,max).all());
   const instance=(await env.DB.prepare("SELECT value FROM settings WHERE key='telemetry_instance_id'").first())?.value;
   const next=rows.length?Number(rows.at(-1).seq):cursor;
+  // MAX(seq) is indexed and includes gaps: it is an upper bound for cursor progress,
+  // not a count of events. Old peers omit this field; the importer handles both.
+  const last=await env.DB.prepare('SELECT MAX(seq) AS n FROM telemetry_events').first();
+  const totalCursor=Number(last?.n)||0;
   // Only coarse five-minute buckets leave the server; no exact playback timestamps.
   const shared=rows.map(row=>({...row,played_at:Math.floor(Number(row.played_at)/300000)*300000,track_id:''}));
-  return result({ok:true,protocol:1,nodeId:instance,cursor:next,events:shared});
+  return result({ok:true,protocol:1,nodeId:instance,cursor:next,totalCursor,hasMore:next<totalCursor,events:shared});
 }
 
 function validateEvent(row) {
@@ -342,28 +346,29 @@ export async function syncTelemetryPeers(env,{fetcher=fetch,force=false,selected
   if(selectedUrls===null && available.length)await db.prepare("INSERT INTO settings(key,value) VALUES('telemetry_sync_offset',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .bind(String((start+count)%available.length)).run();
   let imported=0,checked=0,errors=0;
+  const progress=[];
   for(const url of peers) {
     try {
       const base=new URL(url);
       if(!['https:','http:'].includes(base.protocol)||base.username||base.password)continue;
       const ping=requireNoRedirect(await fetcher(new URL('/api/peer',base),{signal:AbortSignal.timeout(5000),redirect:'manual'}));
-      if(!ping.ok||!(await ping.json())?.ok)continue;
+      if(!ping.ok||!(await ping.json())?.ok){errors++;progress.push({url,error:'Peer identity unavailable'});continue;}
       const state=await db.prepare('SELECT node_id,cursor FROM telemetry_peer_cursors WHERE url=?').bind(url).first();
       const cursor=Number(state?.cursor)||0;
       const feedUrl=new URL('/api/telemetry/feed',base);
       feedUrl.searchParams.set('cursor',String(cursor));feedUrl.searchParams.set('limit',String(MAX_BATCH));
       const response=requireNoRedirect(await fetcher(feedUrl,{signal:AbortSignal.timeout(9000),redirect:'manual'}));
-      if(response.status===404||response.status===403)continue; // Older/non-sharing peers are optional.
+      if(response.status===404||response.status===403){errors++;progress.push({url,error:'Telemetry feed unavailable (HTTP '+response.status+')'});continue;}
       if(!response.ok)throw Error('Upstream HTTP '+response.status);
       const j=await response.json();
       if(!j.ok||j.protocol!==1||!/^[-a-f0-9]{10,90}$/i.test(String(j.nodeId||''))||!Array.isArray(j.events)||j.events.length>MAX_BATCH)
         throw Error('Incompatible telemetry feed');
-      if(j.nodeId===local)continue; // Never import our own replicated rows from a peer.
+      if(j.nodeId===local){progress.push({url,complete:true,skipped:'Own server',imported:0});continue;} // Never import our own replicated rows from a peer.
       if(state?.node_id&&state.node_id!==j.nodeId){
         // Peer reset or database restoration: next cycle starts from cursor 0.
         await db.prepare('UPDATE telemetry_peer_cursors SET node_id=?,cursor=0,synced_at=?,last_error=? WHERE url=?')
           .bind(j.nodeId,now,'Peer identity changed; restarting cursor',url).run();
-        continue;
+        progress.push({url,cursor:0,hasMore:true,imported:0,reset:true});continue;
       }
       const rows=j.events.map(validateEvent);
       if(rows.some(r=>!r))throw Error('Invalid telemetry event');
@@ -376,10 +381,13 @@ export async function syncTelemetryPeers(env,{fetcher=fetch,force=false,selected
         ON CONFLICT(url) DO UPDATE SET node_id=excluded.node_id,cursor=excluded.cursor,
           synced_at=excluded.synced_at,last_error=''`).bind(url,j.nodeId,next,now));
       const outcomes=await db.batch(inserts);
-      imported+=outcomes.slice(0,-1).reduce((n,x)=>n+changes(x),0);
-      checked++;
+      const newCount=outcomes.slice(0,-1).reduce((n,x)=>n+changes(x),0);
+      imported+=newCount;checked++;
+      const total=Number.isSafeInteger(Number(j.totalCursor))&&j.totalCursor!=null?Number(j.totalCursor):null;
+      const more=typeof j.hasMore==='boolean'?j.hasMore:(rows.length===MAX_BATCH);
+      progress.push({url,cursor:next,totalCursor:total,hasMore:more,complete:!more,received:rows.length,imported:newCount});
     } catch(e) {
-      errors++;
+      errors++;progress.push({url,error:text(e.message,120)});
       await db.prepare(`INSERT INTO telemetry_peer_cursors(url,node_id,cursor,synced_at,last_error)
         VALUES(?,'',0,0,?) ON CONFLICT(url) DO UPDATE SET last_error=excluded.last_error`)
         .bind(url,text(e.message,120)).run().catch(()=>{});
@@ -388,7 +396,7 @@ export async function syncTelemetryPeers(env,{fetcher=fetch,force=false,selected
   // A successful manual import must appear immediately in HIVE summaries;
   // summaries otherwise remain cached for up to five minutes.
   if(imported>0)await db.prepare('DELETE FROM telemetry_summary_cache').run();
-  return {checked,imported,errors,totalPeers:available.length};
+  return {checked,imported,errors,totalPeers:available.length,progress};
 }
 
 

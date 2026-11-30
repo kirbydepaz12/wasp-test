@@ -27,7 +27,7 @@ async function loadDockerMusicFolders(){
    const data=await response.json();if(!response.ok)throw Error(data.error||'Unable to read Docker folders');
    dockerFoldersAvailable=true;$('#collectionTabFolders').classList.remove('hidden');
    const defaults=new Set(data.defaults||[]),more=new Set(data.additional||[]);
-   $('#dockerMusicRoots').innerHTML=(data.roots||[]).map(root=>`<div class="docker-folder-row"><code>${esc(root)}</code><span class="muted">${defaults.has(root)?'Default mount':more.has(root)?'Additional mount':'Configured mount'}</span>${more.has(root)?`<button class="btn ghost" type="button" data-folder-remove="${esc(root)}">Remove from scanner</button>`:''}</div>`).join('');
+   $('#dockerMusicRoots').innerHTML=(data.roots||[]).map(root=>`<div class="docker-folder-row"><code>${esc(root)}</code><span class="muted">${defaults.has(root)?'Default mount':more.has(root)?'Additional mount':'Configured mount'}</span><div class="folder-scan-progress" role="status">${data.progress?.[root]?.percent==null?'<progress aria-label="Directory discovery in progress"></progress>':`<progress max="100" value="${data.progress[root].percent}" aria-label="Scan ${esc(root)}"></progress>`}<small>${esc(data.progress?.[root]?.state||'pending')} · ${Number(data.progress?.[root]?.processed||0).toLocaleString()} / ${Number(data.progress?.[root]?.total||0).toLocaleString()} · ${data.progress?.[root]?.percent==null?'Counting…':data.progress[root].percent+'%'}</small></div>${more.has(root)?`<button class="btn ghost" type="button" data-folder-remove="${esc(root)}">Remove from scanner</button>`:''}</div>`).join('');
    status.textContent=data.scanning?'Directory scanner is currently running.':'Paths are read-only; music scanning runs automatically.';
    return true;
  }catch(e){status.textContent=e.message;return false;}
@@ -76,7 +76,7 @@ function showPane() {
   if (k === "users") showUsersTab(route.split("/")[1] === "announcements" ? "announcements" : "accounts");
   $("#docsNav").setAttribute("aria-current",k==="docs"?"page":"false");
   if (k === "docs") loadDocs();
-  if (k === "requests") showRequestTab(route === "requests/spotify");
+  if (k === 'requests') showRequestTab(route.split('/')[1]||'queue');
   if (k === "network") showNetworkTab(route.split("/")[1] || "peers");
   pollAdminPublishRequests();
   window.scrollTo(0, 0);
@@ -495,16 +495,40 @@ $("#plImg").addEventListener("change", async (e) => {
 
 // Spotify settings live in Requests, not in public site branding settings.
 let spotifyConfigLoaded = false;
-function showRequestTab(spotify) {
-  $("#spotifyHttpsWarning").classList.toggle("hidden", location.protocol === "https:" || ["localhost", "127.0.0.1", ""].includes(location.hostname));
-  $("#reqTabQueue").setAttribute("aria-selected", String(!spotify));
-  $("#reqTabSpotify").setAttribute("aria-selected", String(spotify));
-  $("#reqQueuePanel").classList.toggle("hidden", spotify);
-  $("#reqSpotifyPanel").classList.toggle("hidden", !spotify);
-  if (spotify && !spotifyConfigLoaded) loadSpotifyConfig();
+let dmxSettingsLoaded=false;
+function showRequestTab(kind='queue'){
+ const spotify=kind===true||kind==='spotify',dmx=kind==='dmx';
+ $('#spotifyHttpsWarning').classList.toggle('hidden',location.protocol==='https:'||['localhost','127.0.0.1',''].includes(location.hostname));
+ for(const [tab,active] of [['reqTabQueue',!spotify&&!dmx],['reqTabSpotify',spotify],['reqTabDMX',dmx]])$('#'+tab).setAttribute('aria-selected',String(active));
+ $('#reqQueuePanel').classList.toggle('hidden',spotify||dmx);
+ $('#reqSpotifyPanel').classList.toggle('hidden',!spotify);
+ $('#reqDMXPanel').classList.toggle('hidden',!dmx);
+ if(spotify&&!spotifyConfigLoaded)loadSpotifyConfig();
+ if(dmx)void loadDmxPushSettings();
 }
-$("#reqTabQueue").addEventListener("click", () => { location.hash = "requests"; showRequestTab(false); });
-$("#reqTabSpotify").addEventListener("click", () => { location.hash = "requests/spotify"; showRequestTab(true); });
+$('#reqTabQueue').onclick=()=>{location.hash='requests';showRequestTab('queue');};
+$('#reqTabSpotify').onclick=()=>{location.hash='requests/spotify';showRequestTab('spotify');};
+$('#reqTabDMX').onclick=()=>{location.hash='requests/dmx';showRequestTab('dmx');};
+async function loadDmxPushSettings(){
+ const status=$('#dmxPushStatus');
+ try{
+  const r=await fetch('/api/admin/dmx',{cache:'no-store'}),d=await r.json();if(!r.ok)throw Error(d.error||'Failed to load DMX configuration');
+  $('#dmxEndpoint').value=d.endpoint||'';$('#dmxEnabled').checked=!!d.enabled;
+  $('#dmxPushDetails').textContent=`Delivery acknowledgements: ${Number(d.delivered)||0} · Last attempt: ${d.lastAttempt?new Date(d.lastAttempt).toLocaleString():'never'} · ${d.supported?'Docker ready':'Docker deployment required'}`;
+  status.textContent=d.lastError||'Configure the receiver before enabling automatic push.';
+ }catch(e){status.textContent=e.message;}
+}
+$('#dmxSettingsForm').onsubmit=async e=>{
+ e.preventDefault();const status=$('#dmxPushStatus');status.textContent='Saving…';
+ try{const r=await post('/api/admin/dmx',{endpoint:$('#dmxEndpoint').value.trim(),enabled:$('#dmxEnabled').checked});const d=await r.json();if(!r.ok)throw Error(d.error||'Cannot save');status.textContent='Saved on this WASP deployment. Other WASP servers are unaffected.';await loadDmxPushSettings();}
+ catch(e){status.textContent=e.message;}
+};
+$('#dmxPushNow').onclick=async()=>{
+ const button=$('#dmxPushNow'),status=$('#dmxPushStatus');button.disabled=true;status.textContent='Sending pending requests…';
+ try{const r=await post('/api/admin/dmx/push',{}),d=await r.json();if(!r.ok)throw Error(d.error||'Receiver unavailable');status.textContent=d.skipped?'Push is disabled. Enable and save the DMX address first.':`${d.delivered||0} new request(s) acknowledged by DMX-WASP.`;}
+ catch(e){status.textContent=e.message;}
+ finally{button.disabled=false;}
+};
 async function loadSpotifyConfig() {
   const state = $("#spotifyConfigState"), msg = $("#spotifyConfigMsg");
   state.textContent = "Loading Spotify settings…";
@@ -1937,25 +1961,39 @@ $('#telemetrySelectAll').onclick=()=>{
   $('#telemetrySelectAll').textContent=check?'Deselect all peers':'Select all peers';
 };
 $('#telemetryPullSelected').onclick=async()=>{
-  if(telemetryPullBusy)return;
-  const peers=[...$('#telemetryPeerChoices').querySelectorAll('input:checked')].map(x=>x.value);
-  const status=$('#telemetryPullStatus'),progress=$('#telemetryPullProgress');
-  if(!peers.length){status.textContent='Select one or more connected peers first.';return;}
-  telemetryPullBusy=true;$('#telemetryPullSelected').disabled=true;progress.hidden=false;progress.value=0;
-  let imported=0,checked=0,errors=0,completed=0;
-  try {
-    // Each Worker request processes at most 10 peers; batch larger selections
-    // to keep serverless execution bounded while honoring Select all.
-    for(let i=0;i<peers.length;i+=10){
-      status.textContent=`Pulling telemetry: ${Math.min(i+10,peers.length)} of ${peers.length} peers requested…`;
-      const r=await post('/api/admin/telemetry/pull',{peers:peers.slice(i,i+10)});
-      const d=await r.json();if(!r.ok)throw Error(d.error||'Telemetry pull failed');
-      imported+=Number(d.imported)||0;checked+=Number(d.checked)||0;errors+=Number(d.errors)||0;
-      completed+=Math.min(10,peers.length-i);progress.value=Math.round(completed*100/peers.length);
-    }
-    status.textContent=`Finished: ${imported} new plays imported from ${checked} peer feeds; ${errors} unavailable or failed. HIVE summaries include these events without double-counting. Refresh Telemetry to see updated totals.`;
-  }catch(e){status.textContent=`Pull stopped after ${completed} peers: ${e.message}. Imported plays remain saved; retry is duplicate-safe.`;}
-  finally{telemetryPullBusy=false;$('#telemetryPullSelected').disabled=false;progress.hidden=false;}
+ if(telemetryPullBusy)return;
+ const peers=[...$('#telemetryPeerChoices').querySelectorAll('input:checked')].map(x=>x.value);
+ const status=$('#telemetryPullStatus'),progress=$('#telemetryPullProgress');
+ if(!peers.length){status.textContent='Select one or more connected peers first.';return;}
+ telemetryPullBusy=true;$('#telemetryPullSelected').disabled=true;progress.hidden=false;progress.removeAttribute('value');
+ let imported=0,completed=0,failed=0,pages=0,interrupted=false;
+ try{
+  // Each call imports one durable page (up to 200 listening events). Cursor is
+  // committed with the rows. Resume after browser failure without duplicates.
+  for(const peer of peers){
+   let done=false,peerFailed=false;
+   for(let batch=0;batch<500;batch++){
+    status.textContent=`Recovering HIVE telemetry from peer ${completed+1}/${peers.length} · page ${batch+1} · ${imported.toLocaleString()} new events saved…`;
+    const r=await post('/api/admin/telemetry/pull',{peers:[peer]});
+    const d=await r.json();if(!r.ok)throw Error(d.error||'Telemetry pull failed');
+    const item=(d.progress||[])[0];pages++;imported+=Number(d.imported)||0;
+    if(!item||item.error){failed++;peerFailed=true;status.textContent=`${peer}: ${item?.error||'No progress reported'}. Remaining peers will continue.`;break;}
+    if(item.totalCursor!=null&&item.totalCursor>0){
+     const current=(completed+Math.min(1,(item.cursor||0)/item.totalCursor))/peers.length;
+     progress.value=Math.min(99,Math.round(current*100));
+    }else if(!item.hasMore){progress.value=Math.round((completed+1)*100/peers.length);}
+    else progress.removeAttribute('value'); // Older peer: total unknown.
+    status.textContent=`Peer ${completed+1}/${peers.length}, page ${batch+1}: ${Number(item.cursor||0).toLocaleString()}${item.totalCursor!=null?' / '+Number(item.totalCursor).toLocaleString():''} cursor · ${imported.toLocaleString()} new plays imported`; 
+    if(item.complete||!item.hasMore){done=true;break;}
+   }
+   if(!done&&!peerFailed){interrupted=true;status.textContent='Reached 500-page safety limit; run again to resume.';break;}
+   completed++;
+   if(!failed||completed<peers.length)progress.value=Math.round(completed*100/peers.length);
+  }
+  if(!interrupted&&failed===0){progress.value=100;status.textContent=`Recovery complete: ${imported.toLocaleString()} new confirmed plays saved across ${completed} peer(s), ${pages} pages. The stored peer cursors are caught up to the last observed feed page. Run again before shutting down AWS to pick up new plays.`;}
+  else status.textContent+=` · ${imported.toLocaleString()} imported; ${failed} failed feed(s). Saved cursors allow safe retry.`;
+ }catch(e){status.textContent=`Paused after ${pages} pages and ${imported.toLocaleString()} imported plays: ${e.message}. Run again to resume.`;}
+ finally{telemetryPullBusy=false;$('#telemetryPullSelected').disabled=false;progress.hidden=false;}
 };
 // Refresh the current server's derived summaries, without pulling any peers.
 $('#telemetryRecalculate').onclick=async()=>{
@@ -2361,7 +2399,7 @@ async function loadDuplicates(){
     const st=result.status||{},pct=st.total?Math.round((st.scanned||0)*100/st.total):0;
     $('#hashScanProgress').value=Math.max(0,Math.min(100,pct));
     $('#hashScanState').textContent=`${st.state||'not_run'} · ${(st.scanned||0).toLocaleString()} / ${(st.total||0).toLocaleString()} files · ${(st.changed||0).toLocaleString()} newly hashed`+(st.error?' · '+st.error:'');
-    $('#duplicateList').innerHTML=result.groups?.length?result.groups.map(g=>`<section class="card" style="background:transparent"><b>${g.qty} identical files</b><p class="muted">SHA-256: <code>${esc(g.sha)}</code></p><table><thead><tr><th>Song</th><th>Source</th><th>Size</th><th>Action</th></tr></thead><tbody>${(g.items||[]).map(item=>`<tr><td>${esc(item.title||item.id)}<br><span class="muted">${esc(item.source_path||item.artist||'')}</span></td><td>${esc(item.source)}</td><td>${(Number(item.size)||0).toLocaleString()} bytes</td><td>${item.source==='upload'?`<button class="btn danger" data-duplicate-delete="${esc(item.id)}">Review delete</button>`:'Read-only'}</td></tr>`).join('')}</tbody></table></section>`).join(''):'<p class="muted">No exact duplicates indexed yet. Schedule a scan or scan now.</p>';
+    $('#duplicateList').innerHTML=result.groups?.length?result.groups.map(g=>`<section class="card" style="background:transparent"><b>${g.qty} identical files</b><p class="muted">SHA-256: <code>${esc(g.sha)}</code></p><table><thead><tr><th>Song</th><th>Source</th><th>Size</th><th>Action</th></tr></thead><tbody>${(g.items||[]).map(item=>`<tr><td>${esc(item.title||item.id)}<br><span class="muted">${esc(item.source_path||item.artist||'')}</span></td><td>${esc(item.source)}</td><td>${(Number(item.size)||0).toLocaleString()} bytes</td><td><button class="btn danger" data-duplicate-delete="${esc(item.id)}" ${item.can_delete?'':'disabled'} title="${esc(item.reason||'Delete this duplicate after confirming a surviving copy')}">Delete duplicate</button></td></tr>`).join('')}</tbody></table></section>`).join(''):'<p class="muted">No exact duplicates indexed yet. Schedule a scan or scan now.</p>';
   }catch(e){flashMsg('#duplicateMsg',e.message,true);}finally{duplicateRefreshBusy=false;}
 }
 $('#hashScanNow').onclick=async()=>{
@@ -2372,13 +2410,14 @@ $('#hashScanNow').onclick=async()=>{
 $('#duplicateList').onclick=async e=>{
   const btn=e.target.closest('button[data-duplicate-delete]');if(!btn)return;
   const id=btn.dataset.duplicateDelete;
-  if(!confirm('This will permanently delete this managed upload ONLY if an identical file survives and it has no plays, reactions or playlist references. Continue?'))return;
+  if(!confirm('Permanently delete this exact duplicate from its storage only after verifying a surviving identical copy? Read-only /music files and the last copy are protected. This cannot be undone.'))return;
   const word=prompt('To confirm, type: delete duplicate');if(word!=='delete duplicate')return;
   const r=await fetch('/api/admin/duplicates/'+encodeURIComponent(id),{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({confirm:word})});
   const data=await r.json().catch(()=>({}));flashMsg('#duplicateMsg',r.ok?'Eligible duplicate deleted.':(data.error||'Deletion refused'),!r.ok);
   if(r.ok){await loadDuplicates();refresh();}
 };
 setInterval(()=>{if(location.hash.startsWith('#duplicates'))loadDuplicates();},12000);
+setInterval(()=>{if(location.hash.startsWith('#collection/music-folders'))void loadDockerMusicFolders();},2500);
 
 // Low-frequency polling for outstanding publishing requests; no user addresses are exposed.
 setInterval(pollAdminPublishRequests,30000);

@@ -1343,3 +1343,6 @@ body.sidebar-collapsed .nav-notice-dot.notice-compact{display:block;position:abs
 .delist-entry-name{min-width:0;overflow-wrap:anywhere}
 @media(max-width:900px){.delists-add-form,.delists-add-form:has(#delistsTitleWrap.hidden){grid-template-columns:repeat(2,minmax(0,1fr))}.delist-hide-check{grid-column:1/-1}}
 @media(max-width:600px){.delists-add-form,.delists-add-form:has(#delistsTitleWrap.hidden){grid-template-columns:minmax(0,1fr)}.delists-add-form .delist-submit{width:100%}.delist-hide-check{grid-column:1}.delist-suggestions{width:100%;max-width:100%}}
+
+/* v18.4 per-directory scan progress */
+.folder-scan-progress{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:180px}.folder-scan-progress progress{width:190px;max-width:100%;height:10px}.folder-scan-progress small{font-size:11px;color:var(--muted,#aaa)}

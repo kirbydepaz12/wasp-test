@@ -6,7 +6,7 @@
 <meta name="robots" content="noindex">
 <title>Admin · WASP</title>
 <link rel="icon" id="favicon" href="/wasp-icon.png">
-<link rel="stylesheet" href="/style.css?v=18.3.0f">
+<link rel="stylesheet" href="/style.css?v=18.4.0">
 </head>
 <body style="--ph:0px;padding-bottom:0">
 
@@ -191,6 +191,7 @@
       <div class="tabs sub" role="tablist" aria-label="Request administration">
         <button class="tab" id="reqTabQueue" type="button" role="tab" aria-controls="reqQueuePanel" aria-selected="true">Request queue</button>
         <a class="tab" href="/#request/previous" target="_blank" rel="noopener">Previous requests</a>
+        <button class="tab" id="reqTabDMX" type="button" role="tab" aria-controls="reqDMXPanel" aria-selected="false">DMX</button>
         <button class="tab" id="reqTabSpotify" type="button" role="tab" aria-controls="reqSpotifyPanel" aria-selected="false">Spotify settings</button>
       </div>
       <div id="reqQueuePanel" role="tabpanel" aria-labelledby="reqTabQueue">
@@ -205,6 +206,20 @@
             <button class="btn ghost" type="button" id="reqRemoveAll">Remove all requests</button>
           </div><p class="muted">HIVE removals are local only. Hide offline temporarily removes a verified offline origin’s request until it reconnects. Removing local requests cancels them across HIVE. Completed requests and music are preserved.</p>
           <div id="reqRows" class="muted">The queue is empty.</div>
+        </div>
+      </div>
+      <div id="reqDMXPanel" class="hidden" role="tabpanel" aria-labelledby="reqTabDMX">
+        <div class="card">
+          <h2>DMX request push</h2>
+          <p class="muted">Configure a trusted DMX-WASP address on your local network. WASP sends new song, artist and album requests automatically when enabled. The receiver must implement <code>POST /api/wasp/requests/push</code>; until DMX-WASP is updated, attempts will report that the endpoint is unavailable rather than claiming a download succeeded.</p>
+          <form id="dmxSettingsForm" class="form" style="flex-direction:column;align-items:stretch;gap:12px">
+            <label for="dmxEndpoint">Local DMX-WASP address</label>
+            <input id="dmxEndpoint" type="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.38:6596" style="width:100%" />
+            <label><input id="dmxEnabled" type="checkbox"> Automatically push WASP requests to DMX-WASP</label>
+            <div class="form"><button type="submit" class="btn">Save DMX settings</button><button id="dmxPushNow" class="btn ghost" type="button">Push pending requests now</button></div>
+          </form>
+          <p id="dmxPushStatus" class="msg" role="status" aria-live="polite"></p>
+          <p id="dmxPushDetails" class="muted"></p>
         </div>
       </div>
       <div id="reqSpotifyPanel" class="hidden" role="tabpanel" aria-labelledby="reqTabSpotify">
@@ -740,6 +755,6 @@
     <div class="form" style="justify-content:flex-end"><button class="btn ghost" type="button" id="cCancel">Cancel</button><button class="btn danger solid" id="cGo" type="submit" disabled>Delete everything</button></div>
   </form>
 </dialog>
-<script type="module" src="/admin.js?v=18.3.0f"></script>
+<script type="module" src="/admin.js?v=18.4.0"></script>
 </body>
 </html>

@@ -15,12 +15,13 @@ import {safeFeedUrl,feedTab,fetchFeed} from './rss-feeds.js';
 import {autoRecreateMatch,recreateCandidates} from './collection-recreate.js';
 import {readDelists,markDelisted,evaluateDelist,addDelist,removeDelist,setDelistVisibility,suggestDelists} from "./delists.js";
 import {parseAlbumReactionKey} from "../public/album-reactions.mjs";
+import {dmxAdminApi,pushPendingDmx} from "./dmx-push.js";
 // Music app Worker: public listening + admin management.
 // Storage: R2 (mp3 files + artwork, binding MUSIC) and D1 (library, playlists, reactions, admin hash, sessions, binding DB).
 
 // Salted PBKDF2 hash of the first-time admin password. Change it from the admin page after first login.
-const BUILD_VERSION = "18.3.0f";
-const BUILD_LABEL = "Announcement Expiration Hotfix";
+const BUILD_VERSION = "18.4.0";
+const BUILD_LABEL = "Safe duplicates, scan progress, HIVE recovery & DMX push";
 const DEFAULT_SALT = "9756e918a7545f9eec461ee48491018a";
 const DEFAULT_HASH = "539db4ea2054366abc97375b551b16c115622e1a89b8f9cf75cea28345c6ba26";
 
@@ -2218,6 +2219,14 @@ async function api(req, env, url, ctx) {
   if(path==='/api/rss'||path.startsWith('/api/rss/feed/'))return rssApi(req,DB,path,m);
   // Docker-only music directory registry. Admin credentials stay in the Worker;
   // only the per-installation scanner secret can reach the loopback gateway.
+  if((path==='/api/admin/dmx'||path==='/api/admin/dmx/push')&&['GET','POST'].includes(m)){
+    const info=await sessionInfo(req,env);if(info?.role!=='admin')return json({error:'Administrator required'},403);
+    return dmxAdminApi(req,env,path);
+  }
+  if(path==='/api/internal/dmx-tick'&&m==='POST'){
+    if(env.WASP_RUNTIME!=='docker'||!env.SCANNER_SECRET||req.headers.get('x-scanner-secret')!==env.SCANNER_SECRET)return json({error:'Forbidden'},403);
+    return json(await pushPendingDmx(env));
+  }
   if(path==='/api/admin/music-folders'){
     const info=await sessionInfo(req,env);
     if(info?.role!=='admin')return json({error:'Administrator required'},403);
@@ -2891,6 +2900,7 @@ async function api(req, env, url, ctx) {
       await DB.prepare("INSERT INTO requests (id, kind, title, artist, album, image, url, dedupe, voter, ip, created_at, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(newId, item.kind, item.title, item.artist || "", item.album || "", item.image, item.url || null, item.dedupe, voter, ipH, createdAt, record.meta).run();
       try{await publishHiveRequest(env,record);}catch(e){console.warn('Request federation broadcast delayed:',e.message);}
+      const dmxJob=pushPendingDmx(env).catch(()=>{});if(ctx?.waitUntil)ctx.waitUntil(dmxJob);
     } catch { return json({ error: "That's already in the queue.", code: "in_queue" }, 409); }
     const { n } = await DB.prepare("SELECT COUNT(*) AS n FROM requests WHERE status = 'active'").first();
     return json({ ok: true, position: n }, 201);
@@ -4292,6 +4302,7 @@ async function api(req, env, url, ctx) {
     const status=(await DB.prepare("SELECT value FROM settings WHERE key='fingerprint_status'").first())?.value;
     // Exact-byte duplicates.  Upload objects and server-folder files are distinct
     // storage sources; legacy upload hashes are not repeated on folder rows.
+    const writableRoots=String(env.WASP_DUPLICATE_WRITABLE_ROOTS||'').split(',').filter(x=>/^\/(?:music[\w-]*|dmx-(?:auto|manual))$/.test(x)&&x!=='/music');
     const cte=`WITH sources AS (
       SELECT id,hash AS sha,size,'upload' AS source,'' AS source_path FROM tracks WHERE hash IS NOT NULL
       UNION ALL
@@ -4300,7 +4311,46 @@ async function api(req, env, url, ctx) {
     const summary=await DB.prepare(cte+" SELECT COALESCE(SUM(qty-1),0) AS duplicates, COUNT(*) AS groups FROM dup").first();
     const groups=(await DB.prepare(cte+" SELECT d.sha,d.qty,COALESCE(SUM(s.size),0) AS total_bytes FROM dup d JOIN sources s ON s.sha=d.sha GROUP BY d.sha,d.qty ORDER BY d.qty DESC,d.sha LIMIT 100").all()).results;
     const entries=(await DB.prepare(cte+" SELECT s.id,s.sha,s.size,s.source,s.source_path,t.title,t.artist,t.plays, (SELECT COUNT(*) FROM playlist_tracks p WHERE p.track_id=s.id)+(SELECT COUNT(*) FROM user_playlist_tracks u WHERE u.track_id=s.id) AS references_count FROM sources s JOIN dup d ON s.sha=d.sha LEFT JOIN tracks t ON t.id=s.id ORDER BY s.sha,s.source DESC LIMIT 1000").all()).results;
-    return json({groups:groups.map(g=>({...g,items:entries.filter(e=>e.sha===g.sha)})),duplicate_count:summary?.duplicates||0,duplicate_groups:summary?.groups||0,status:status?JSON.parse(status):{state:"not_run"},note:"Only eligible, unused web-uploaded duplicates can be deleted. /music is mounted read-only."});
+    return json({groups:groups.map(g=>({...g,items:entries.filter(e=>e.sha===g.sha).map(item=>{
+      const eligible=Number(g.qty)>1&&Number(item.plays||0)===0&&Number(item.references_count||0)===0;
+      const writable=item.source==='folder'&&env.WASP_RUNTIME==='docker'&&writableRoots.some(root=>item.source_path?.startsWith(root+'/'));
+      return {...item,can_delete:eligible&&(item.source==='upload'||writable),reason:!eligible?'Last copy, played or referenced':item.source==='folder'&&!writable?'Read-only mount; enable explicit writable cleanup in Docker':null};
+    })})),duplicate_count:summary?.duplicates||0,duplicate_groups:summary?.groups||0,status:status?JSON.parse(status):{state:"not_run"},note:"Only eligible, unused web-uploaded duplicates can be deleted. /music is mounted read-only."});
+  }
+  if((x=path.match(/^\/api\/admin\/duplicates\/folder-(?<hashid>[a-f0-9]{40})$/)) && m==='DELETE'){
+    const body=await req.json().catch(()=>({}));
+    if(body.confirm!=='delete duplicate')return json({error:'Explicit confirmation required.'},400);
+    if(env.WASP_RUNTIME!=='docker'||!env.SCANNER_SECRET)return json({error:'Only authorized Docker folders support cleanup.'},403);
+    const id='folder-'+x.groups.hashid;
+    const row=await DB.prepare(`SELECT f.track_id,f.sha256,f.size,f.source_path,t.plays FROM file_fingerprints f
+      JOIN tracks t ON t.id=f.track_id WHERE f.track_id=?`).bind(id).first();
+    if(!row)return json({error:'Fingerprint missing; scan the folder again.'},404);
+    const roots=String(env.WASP_DUPLICATE_WRITABLE_ROOTS||'').split(',').filter(root=>/^\/(?:music[\w-]*|dmx-(?:auto|manual))$/.test(root)&&root!=='/music');
+    if(!roots.some(root=>row.source_path.startsWith(root+'/')))return json({error:'Folder is read-only or not authorized for deletion.'},403);
+    const refs=await DB.prepare(`SELECT (SELECT COUNT(*) FROM playlist_tracks WHERE track_id=?)+
+      (SELECT COUNT(*) FROM user_playlist_tracks WHERE track_id=?)+
+      (SELECT COUNT(*) FROM reactions WHERE track_id=?)+
+      (SELECT COUNT(*) FROM user_song_reactions WHERE track_id=?) AS n`).bind(id,id,id,id).first();
+    if(refs?.n||Number(row.plays||0)>0)return json({error:'This recording has plays or references and cannot be deleted.'},409);
+    const active=await DB.prepare("SELECT COUNT(*) AS n FROM active_streams WHERE origin='' AND track_id=? AND expires_at>?").bind(id,Date.now()).first();
+    if(Number(active?.n||0)>0)return json({error:'A listener is currently streaming this file.'},409);
+    const uploaded=(await DB.prepare('SELECT id FROM tracks WHERE hash=? AND id<>? LIMIT 10').bind(row.sha256,id).all()).results;
+    const otherPaths=(await DB.prepare('SELECT source_path FROM file_fingerprints WHERE sha256=? AND track_id<>? LIMIT 32').bind(row.sha256,id).all()).results.map(r=>r.source_path);
+    if(!uploaded.length&&!otherPaths.length)return json({error:'This is the last copy. Deletion refused.'},409);
+    let uploadSurvives=false;
+    for(const t of uploaded){if(await env.MUSIC.head(t.id).catch(()=>null)){uploadSurvives=true;break;}}
+    try{
+      const r=await fetch('http://127.0.0.1:8788/_internal/duplicates/delete',{
+        method:'POST',headers:{'x-scanner-secret':env.SCANNER_SECRET,'content-type':'application/json'},
+        body:JSON.stringify({full:row.source_path,sha:row.sha256,size:Number(row.size),alternatePaths:otherPaths,uploadSurvives}),
+        signal:AbortSignal.timeout(25000)});
+      const answer=await r.json();if(!r.ok)return json({error:answer.error||'Folder cleanup refused.'},409);
+      await DB.batch([DB.prepare('DELETE FROM file_fingerprints WHERE track_id=? AND sha256=?').bind(id,row.sha256),
+        DB.prepare('DELETE FROM track_artist_map WHERE track_id=?').bind(id),
+        DB.prepare('DELETE FROM tracks WHERE id=? AND hash IS NULL').bind(id)]);
+      await touchCatalogue(DB);
+      return json({ok:true,deleted_id:id,filesystem:true});
+    }catch(e){return json({error:'Cleanup failed: '+String(e.message).slice(0,180)},503);}
   }
   if((x=path.match(/^\/api\/admin\/duplicates\/([0-9a-f-]+)$/)) && m==="DELETE") {
     const b=await req.json().catch(()=>({}));

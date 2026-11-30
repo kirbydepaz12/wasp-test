@@ -222,6 +222,10 @@ The browser script requires its test dependencies and environment; automated fix
 
 **Before sharing your library with others:** change the installation's default admin password, use a secure deployment, and enable HIVE sharing only when you intend to do so.
 
+### v18.4 release notes
+
+[Telemetry recovery, folder progress, duplicate protections and optional DMX request delivery](docs/V18-4-0-RECOVERY-CLEANUP-DMX.md).
+
 ---
 
 ## Support WASP
@@ -229,13 +233,13 @@ The browser script requires its test dependencies and environment; automated fix
 All support will go toward improving the project, including infrastructure costs and monthly Cloudflare bills when usage exceeds plan limits.
 
 <div align="center">
+  <p><a href="https://playy.online/">playy.online</a></p>
   <a href="https://buymeacoffee.com/kndpz" title="Support WASP on Buy Me a Coffee">
-    <img src="assets/buymeacoffee/black-button.png" alt="Buy me a coffee" width="190">
+    <img src="assets/buymeacoffee/black-button.png" alt="Buy me a coffee" width="148">
   </a>
   <p>
-    <a href="https://buymeacoffee.com/kndpz" title="Scan the Buy Me a Coffee QR code">
-      <img src="assets/buymeacoffee/bmc_qr.png" alt="Buy Me a Coffee QR code" width="120">
+    <a href="https://buymeacoffee.com/kndpz" title="Scan to support WASP">
+      <img src="assets/buymeacoffee/bmc_qr.png" alt="Buy Me a Coffee QR code" width="84">
     </a>
   </p>
-  <p><a href="https://buymeacoffee.com/kndpz">buymeacoffee.com/kndpz</a></p>
 </div>

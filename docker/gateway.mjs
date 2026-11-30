@@ -10,6 +10,8 @@ import {folderFallbackCover} from './folder-art.mjs';
 import {unchanged,loadFileIndex,saveFileIndex} from './file-index-cache.mjs';
 import {createOfflineMetadata} from './offline-metadata.mjs';
 import {validMusicRoot,verifyMusicRoot,readMusicRoots,saveMusicRoots,combinedMusicRoots} from './music-folders.mjs';
+import {deleteVerifiedFolderDuplicate,allowedDuplicateRoots} from './duplicate-cleanup.mjs';
+import {isIP} from 'node:net';
 
 const baseRoots=(process.env.MUSIC_SCAN_PATHS||'/music').split(',').map(x=>x.trim()).filter(Boolean);
 let extraRoots=await readMusicRoots();
@@ -26,12 +28,24 @@ const peerRelay=createPeerRelay({worker});
 const supported=/\.(mp3|flac|m4a|mp4|ogg|opus|wav|aac)$/i;
 async function picardFromFile(full,size){if(!/\.mp3$/i.test(full))return {};let fd;try{fd=await fs.promises.open(full,'r');const len=Math.min(size,6*1024*1024);const buf=Buffer.allocUnsafe(len);const {bytesRead}=await fd.read(buf,0,len,0);return parseFileTags(buf.subarray(0,bytesRead));}catch{return {};}finally{await fd?.close().catch(()=>{});}}
 function fileId(p){return 'folder-'+crypto.createHash('sha1').update(p).digest('hex');}
-async function walk(root,found,force=false){
+async function countAudioFiles(root){
+ let total=0, entries;
+ try{entries=await fs.promises.readdir(root,{withFileTypes:true});}catch{return 0;}
+ for(const entry of entries){
+  if(entry.isSymbolicLink())continue;
+  if(entry.isDirectory())total+=await countAudioFiles(path.join(root,entry.name));
+  else if(entry.isFile()&&supported.test(entry.name))total++;
+ }
+ return total;
+}
+const folderProgress=new Map();
+const getFolderProgress=()=>Object.fromEntries(activeRoots().map(root=>[root,folderProgress.get(root)||{state:'pending',processed:0,total:0,percent:null}]));
+async function walk(root,found,force=false,onFile=()=>{}){
  let entries;try{entries=await fs.promises.readdir(root,{withFileTypes:true});}catch{return;}
  for(const e of entries){
   const full=path.join(root,e.name);
   if(e.isSymbolicLink())continue;
-  if(e.isDirectory()){await walk(full,found,force);continue;}
+  if(e.isDirectory()){await walk(full,found,force,onFile);continue;}
   if(!e.isFile()||!supported.test(e.name))continue;
   try{
    const stat=await fs.promises.stat(full),id=fileId(full);
@@ -47,17 +61,31 @@ async function walk(root,found,force=false){
    found.set(id,{id,path:full,mtime:stat.mtimeMs,size:stat.size,title:meta.common.title||path.parse(full).name,
     artist:meta.common.artist||meta.common.albumartist||'Unknown Artist',album:meta.common.album||'Unknown Album',
     duration:meta.format.duration||0,track_no:meta.common.track?.no||0,release_year:tags.release_year||meta.common.year||0,genre:tags.genre||meta.common.genre?.[0]||'',original_date:tags.original_date||'',release_date:tags.release_date||'',artist_names:tags.artist_names||[],musicbrainz_artist_ids:tags.musicbrainz_artist_ids||[],artist_origins:tags.artist_origins||[],tagVersion:2,hasCover:covers.has(id)});
-  }catch(e){console.warn('Skipping unreadable file',full,e.message);}
+  }catch(e){console.warn('Skipping unreadable file',full,e.message);}finally{onFile();}
  }
 }
 let scanning=false;
 async function scan(){
  if(scanning)return;scanning=true;
+ for(const root of activeRoots())folderProgress.set(root,{state:'pending',processed:0,total:0,percent:null});
+ let scanRoot='';
  try{
   let token=persisted.token;
   try{const r=await fetch(worker+'/api/internal/folder-rescan-token',{headers:{'x-scanner-secret':secret},signal:AbortSignal.timeout(5000)});if(r.ok)token=String((await r.json()).token||'');}catch{}
   const force=token!==persisted.token;
-  const found=new Map();for(const root of activeRoots())await walk(root,found,force);
+  const found=new Map();
+  for(const root of activeRoots()){
+   scanRoot=root;
+   folderProgress.set(root,{state:'counting',processed:0,total:0,percent:null});
+   const total=await countAudioFiles(root);
+   let processed=0;
+   folderProgress.set(root,{state:'scanning',processed,total,percent:total?0:100});
+   await walk(root,found,force,()=>{
+    processed++;
+    folderProgress.set(root,{state:'scanning',processed,total,percent:total?Math.min(100,Math.round(processed*100/total)):100});
+   });
+   folderProgress.set(root,{state:'complete',processed,total,percent:100});
+  }
   // Never commit the cache until all changed tracks were acknowledged; a failed
   // database write must be retried on the next directory poll.
   const changed=[...found.values()].filter(t=>force||t.tagVersion!==1&&!unchanged(catalogue.get(t.id)||persisted.tracks.get(t.id),{mtimeMs:t.mtime,size:t.size})||(catalogue.get(t.id)||persisted.tracks.get(t.id))?.tagVersion!==2);
@@ -69,7 +97,7 @@ async function scan(){
   if(changed.length||force||found.size!==persisted.tracks.size){await saveFileIndex(cacheFile,found,token);persisted={token,tracks:new Map(found)};}
   catalogue.clear();for(const [id,t] of found)catalogue.set(id,t);
   console.log('Scanned',catalogue.size,'server-folder songs; changed',changed.length);
- }catch(e){console.error('Scanner error',e);}finally{scanning=false;}
+ }catch(e){if(scanRoot){const previous=folderProgress.get(scanRoot)||{};folderProgress.set(scanRoot,{...previous,state:'error',error:String(e.message||e).slice(0,160)});}console.error('Scanner error',e);}finally{scanning=false;}
 }
 const fingerprintsEndpoint=worker+'/api/internal/fingerprint-index';
 const scannerHeaders={'content-type':'application/json','x-scanner-secret':secret};
@@ -198,10 +226,41 @@ const server=http.createServer(async(req,res)=>{
    if(!secret||req.headers['x-scanner-secret']!==secret){res.writeHead(403);res.end();return;}
    void hashScan();res.writeHead(202,{'content-type':'application/json'});res.end(JSON.stringify({ok:true}));return;
  }
+ if(u.pathname==='/_internal/dmx-push'&&req.method==='POST'){
+  const respond=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));};
+  if(!secret||req.headers['x-scanner-secret']!==secret){respond(403,{error:'Forbidden'});return;}
+  try{
+   let input='';for await(const part of req){input+=part;if(input.length>25000)throw Error('Payload too large');}
+   const body=JSON.parse(input),url=new URL(body.target),parts=url.hostname.split('.').map(Number);
+   const local=isIP(url.hostname)===4&&(parts[0]===10||parts[0]===127||(parts[0]===192&&parts[1]===168)||(parts[0]===172&&parts[1]>=16&&parts[1]<=31)||(parts[0]===100&&parts[1]>=64&&parts[1]<=127));
+   if(!local||!['http:','https:'].includes(url.protocol)||!['6595','6596'].includes(url.port)||url.username||url.password||url.search||url.hash||url.pathname!=='/')throw Error('Only an approved private DMX LAN address and port are allowed.');
+   if(!Array.isArray(body.events)||body.events.length>20||body.events.some(e=>!['song','album','artist'].includes(e?.kind)))throw Error('Invalid request batch');
+   const receiver=new URL('/api/wasp/requests/push',url);
+   const response=await fetch(receiver,{method:'POST',redirect:'manual',headers:{'content-type':'application/json'},body:JSON.stringify({protocol:1,source:'WASP',requests:body.events}),signal:AbortSignal.timeout(10000)});
+   if(!response.ok){respond(502,{error:response.status===404?'DMX-WASP does not yet support the push receiver endpoint.':`DMX-WASP returned HTTP ${response.status}`});return;}
+   const answer=await response.json().catch(()=>null);
+   if(answer?.ok!==true||!Array.isArray(answer.accepted)){respond(502,{error:'Receiver did not acknowledge request IDs.'});return;}
+   respond(200,{ok:true,accepted:answer.accepted});
+  }catch(e){respond(502,{error:String(e.message||e).slice(0,200)});}return;
+ }
+ if(u.pathname==='/_internal/duplicates/delete'&&req.method==='POST'){
+  if(!secret||req.headers['x-scanner-secret']!==secret){res.writeHead(403);res.end();return;}
+  const respond=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));};
+  try{
+   let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>10000)throw Error('Request too large');}
+   const payload=JSON.parse(raw),roots=allowedDuplicateRoots(process.env.WASP_DUPLICATE_WRITABLE_ROOTS);
+   const result=await deleteVerifiedFolderDuplicate(payload,{roots});
+   // Remove stale entries from the in-memory catalogue and file inventory.
+   const item=[...catalogue.values()].find(x=>x.path===result.path);
+   if(item){catalogue.delete(item.id);covers.delete(item.id);persisted.tracks.delete(item.id);
+    await saveFileIndex(cacheFile,persisted.tracks,persisted.token);}
+   respond(200,{ok:true});
+  }catch(e){respond(409,{error:String(e.message||e).slice(0,220)});}return;
+ }
  if(u.pathname==='/_internal/music-folders'){
    if(!secret||req.headers['x-scanner-secret']!==secret){res.writeHead(403);res.end();return;}
    const send=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));};
-   if(req.method==='GET'){send(200,{runtime:'docker',defaults:baseRoots,additional:extraRoots,roots:activeRoots(),scanning});return;}
+   if(req.method==='GET'){send(200,{runtime:'docker',defaults:baseRoots,additional:extraRoots,roots:activeRoots(),scanning,progress:getFolderProgress()});return;}
    if(!['POST','DELETE'].includes(req.method)){send(405,{error:'Method not allowed'});return;}
    let buf='';try{for await(const chunk of req){buf+=chunk;if(buf.length>2048)throw Error('Request too large');}
      const body=JSON.parse(buf),folder=req.method==='DELETE'?validMusicRoot(body.path):await verifyMusicRoot(body.path);
@@ -210,12 +269,12 @@ const server=http.createServer(async(req,res)=>{
        if(baseRoots.includes(folder)||extraRoots.includes(folder)){send(409,{error:'This folder is already registered.'});return;}
        if(extraRoots.length>=32){send(400,{error:'Maximum 32 additional folders per instance.'});return;}
        const updated=[...extraRoots,folder];await saveMusicRoots(updated);extraRoots=updated;
-       send(200,{ok:true,roots:activeRoots(),defaults:baseRoots,additional:extraRoots,scanning:true});setTimeout(()=>void scan(),20);return;
+       send(200,{ok:true,roots:activeRoots(),defaults:baseRoots,additional:extraRoots,scanning:true,progress:getFolderProgress()});setTimeout(()=>void scan(),20);return;
      }
      if(baseRoots.includes(folder)){send(400,{error:'The default /music folder cannot be removed here.'});return;}
      if(!extraRoots.includes(folder)){send(404,{error:'The folder is not registered.'});return;}
      const updated=extraRoots.filter(s=>s!==folder);await saveMusicRoots(updated);extraRoots=updated;
-     send(200,{ok:true,roots:activeRoots(),defaults:baseRoots,additional:extraRoots,scanning});
+     send(200,{ok:true,roots:activeRoots(),defaults:baseRoots,additional:extraRoots,scanning,progress:getFolderProgress()});
    }catch(e){send(400,{error:String(e.message||e).slice(0,250)});}return;
  }
  if(u.pathname==='/api/local/scan'&&req.method==='POST'){res.writeHead(404);res.end();return;}

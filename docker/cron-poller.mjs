@@ -17,3 +17,8 @@ async function metadataLoop(){
   setTimeout(metadataLoop,3000);
 }
 setTimeout(metadataLoop,15000);
+
+// DMX push is optional. The local Worker tracks delivery IDs and retries only
+// pending requests, so a reload/failed receiver never loses queue history.
+const pushDmx=async()=>{try{await fetch('http://127.0.0.1:8787/api/internal/dmx-tick',{method:'POST',headers:{'x-scanner-secret':secret},signal:AbortSignal.timeout(20000)});}catch{}};
+setInterval(pushDmx,60000);setTimeout(pushDmx,30000);

@@ -73,7 +73,7 @@ assert.equal(groups.data.duplicate_count,1);
 assert.equal(groups.data.groups[0].items.length,2);
 assert.equal((await call(upgraded,'/api/admin/check','POST',{hash},admin)).data.id,fileid);
 // The original folder file can never be removed through this API.
-assert.equal((await call(upgraded,'/api/admin/duplicates/'+folder,'DELETE',{confirm:'delete duplicate'},admin)).status,404);
+assert.equal((await call(upgraded,'/api/admin/duplicates/'+folder,'DELETE',{confirm:'delete duplicate'},admin)).status,403);
 assert.equal((await call(upgraded,'/api/admin/duplicates/'+fileid,'DELETE',{confirm:'wrong'},admin)).status,400);
 // A playlist reference blocks deletion even though the file is redundant.
 sqlite.prepare('INSERT INTO playlists(id,name,created_at) VALUES(?,?,?)').run('pl','Important',1);
