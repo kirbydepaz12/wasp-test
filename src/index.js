@@ -20,7 +20,7 @@ import {dmxAdminApi,pushPendingDmx} from "./dmx-push.js";
 // Storage: R2 (mp3 files + artwork, binding MUSIC) and D1 (library, playlists, reactions, admin hash, sessions, binding DB).
 
 // Salted PBKDF2 hash of the first-time admin password. Change it from the admin page after first login.
-const BUILD_VERSION = "18.4.0b";
+const BUILD_VERSION = "18.4.0c";
 const BUILD_LABEL = "Duplicate scan reset hotfix";
 const DEFAULT_SALT = "9756e918a7545f9eec461ee48491018a";
 const DEFAULT_HASH = "539db4ea2054366abc97375b551b16c115622e1a89b8f9cf75cea28345c6ba26";
@@ -2227,18 +2227,18 @@ async function api(req, env, url, ctx) {
     if(env.WASP_RUNTIME!=='docker'||!env.SCANNER_SECRET||req.headers.get('x-scanner-secret')!==env.SCANNER_SECRET)return json({error:'Forbidden'},403);
     return json(await pushPendingDmx(env));
   }
-  if(path==='/api/admin/music-folders'){
+  if(path==='/api/admin/music-folders'||path==='/api/admin/music-folders/refresh'){
     const info=await sessionInfo(req,env);
     if(info?.role!=='admin')return json({error:'Administrator required'},403);
     if(env.WASP_RUNTIME!=='docker'||!env.SCANNER_SECRET)return json({error:'Only available on Docker deployments.'},404);
-    if(!['GET','POST','DELETE'].includes(m))return json({error:'Method not allowed'},405);
+    if(!(path==='/api/admin/music-folders/refresh'?m==='POST':['GET','POST','DELETE'].includes(m)))return json({error:'Method not allowed'},405);
     let body;
     if(m!=='GET'){
       body=await req.json().catch(()=>null);
       if(!body||typeof body.path!=='string'||body.path.length>180)return json({error:'Invalid container folder.'},400);
     }
     try{
-      const response=await fetch('http://127.0.0.1:8788/_internal/music-folders',{
+      const response=await fetch('http://127.0.0.1:8788/_internal/music-folders'+(path.endsWith('/refresh')?'/refresh':''),{
         method:m,headers:{'x-scanner-secret':env.SCANNER_SECRET,'content-type':'application/json'},
         ...(body?{body:JSON.stringify({path:body.path})}:{}),signal:AbortSignal.timeout(5000)});
       const data=await response.json();return json(data,response.status,{'cache-control':'no-store'});

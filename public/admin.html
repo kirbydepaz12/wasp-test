@@ -83,7 +83,7 @@
           <div class="form" style="gap:10px;align-items:center"><label for="dockerMusicRoot">Container folder</label><input id="dockerMusicRoot" type="text" placeholder="/music2" autocomplete="off" spellcheck="false" style="flex:1;min-width:150px"><button class="btn" type="button" id="dockerMusicAdd" aria-label="Add a mounted music folder">＋ Add folder</button></div>
           <p id="dockerMusicMessage" class="muted" role="status" aria-live="polite"></p>
           <div id="dockerMusicRoots" class="docker-folder-list"></div>
-          <p class="muted">New folders are indexed in the background and on subsequent scanner cycles. Music is never moved, copied or deleted. Removing a folder from scanning does not delete existing indexed database records; unmounted files will not play.</p>
+          <p class="muted">Use Refresh beside any folder to scan it immediately. Only registered, mounted folders are scanned; if downloads are stored elsewhere, bind-mount and register that directory first. New folders are also indexed in the background and on subsequent scanner cycles. Music is never moved, copied or deleted. Removing a folder from scanning does not delete existing indexed database records; unmounted files will not play.</p>
         </div>
       </div>
     </section>
@@ -758,6 +758,6 @@
     <div class="form" style="justify-content:flex-end"><button class="btn ghost" type="button" id="cCancel">Cancel</button><button class="btn danger solid" id="cGo" type="submit" disabled>Delete everything</button></div>
   </form>
 </dialog>
-<script type="module" src="/admin.js?v=18.4.0b"></script>
+<script type="module" src="/admin.js?v=18.4.0c"></script>
 </body>
 </html>

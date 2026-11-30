@@ -27,7 +27,7 @@ async function loadDockerMusicFolders(){
    const data=await response.json();if(!response.ok)throw Error(data.error||'Unable to read Docker folders');
    dockerFoldersAvailable=true;$('#collectionTabFolders').classList.remove('hidden');
    const defaults=new Set(data.defaults||[]),more=new Set(data.additional||[]);
-   $('#dockerMusicRoots').innerHTML=(data.roots||[]).map(root=>`<div class="docker-folder-row"><code>${esc(root)}</code><span class="muted">${defaults.has(root)?'Default mount':more.has(root)?'Additional mount':'Configured mount'}</span><div class="folder-scan-progress" role="status">${data.progress?.[root]?.percent==null?'<progress aria-label="Directory discovery in progress"></progress>':`<progress max="100" value="${data.progress[root].percent}" aria-label="Scan ${esc(root)}"></progress>`}<small>${esc(data.progress?.[root]?.state||'pending')} · ${Number(data.progress?.[root]?.processed||0).toLocaleString()} / ${Number(data.progress?.[root]?.total||0).toLocaleString()} · ${data.progress?.[root]?.percent==null?'Counting…':data.progress[root].percent+'%'}</small></div>${more.has(root)?`<button class="btn ghost" type="button" data-folder-remove="${esc(root)}">Remove from scanner</button>`:''}</div>`).join('');
+   $('#dockerMusicRoots').innerHTML=(data.roots||[]).map(root=>`<div class="docker-folder-row"><code>${esc(root)}</code><span class="muted">${defaults.has(root)?'Default mount':more.has(root)?'Additional mount':'Configured mount'}</span><div class="folder-scan-progress" role="status">${data.progress?.[root]?.percent==null?'<progress aria-label="Directory discovery in progress"></progress>':`<progress max="100" value="${data.progress[root].percent}" aria-label="Scan ${esc(root)}"></progress>`}<small>${esc(data.progress?.[root]?.state||'pending')} · ${Number(data.progress?.[root]?.processed||0).toLocaleString()} / ${Number(data.progress?.[root]?.total||0).toLocaleString()} · ${data.progress?.[root]?.percent==null?'Counting…':data.progress[root].percent+'%'}${data.progress?.[root]?.error?' · '+esc(data.progress[root].error):''}</small></div><button class="btn ghost" type="button" data-folder-refresh="${esc(root)}" ${data.scanning?'disabled title="Wait for the active scan to finish"':''} aria-label="Refresh music folder ${esc(root)}">↻ Refresh</button>${more.has(root)?`<button class="btn ghost" type="button" data-folder-remove="${esc(root)}">Remove from scanner</button>`:''}</div>`).join('');
    status.textContent=data.scanning?'Directory scanner is currently running.':'Paths are read-only; music scanning runs automatically.';
    return true;
  }catch(e){status.textContent=e.message;return false;}
@@ -50,6 +50,17 @@ $('#dockerMusicAdd').onclick=async()=>{
  catch(e){status.textContent=e.message;}finally{button.disabled=false;}
 };
 $('#dockerMusicRoots').onclick=async e=>{
+ const refresh=e.target.closest('[data-folder-refresh]');
+ if(refresh){
+   const folder=refresh.dataset.folderRefresh,status=$('#dockerMusicMessage');
+   refresh.disabled=true;status.textContent='Starting incremental scan for '+folder+'…';
+   try{
+     const response=await post('/api/admin/music-folders/refresh',{path:folder});
+     const result=await response.json();if(!response.ok)throw Error(result.error||'Could not refresh folder');
+     await loadDockerMusicFolders();status.textContent='Refreshing '+folder+' now. Scan progress updates automatically; reload Songs when complete.';
+   }catch(error){status.textContent=error.message;refresh.disabled=false;}
+   return;
+ }
  const button=e.target.closest('[data-folder-remove]');if(!button)return;
  const folder=button.dataset.folderRemove;
  if(!confirm('Stop indexing '+folder+'? This does not remove the Docker bind mount or delete music. Existing indexed tracks may still appear until reconciled.'))return;

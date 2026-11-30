@@ -9,7 +9,7 @@ import {createPeerRelay} from './peer-relay.mjs';
 import {folderFallbackCover} from './folder-art.mjs';
 import {unchanged,loadFileIndex,saveFileIndex} from './file-index-cache.mjs';
 import {createOfflineMetadata} from './offline-metadata.mjs';
-import {validMusicRoot,verifyMusicRoot,readMusicRoots,saveMusicRoots,combinedMusicRoots,optionalDmxDownloadsRoot} from './music-folders.mjs';
+import {validMusicRoot,verifyMusicRoot,readMusicRoots,saveMusicRoots,combinedMusicRoots,optionalDmxDownloadsRoot,scanBaseline} from './music-folders.mjs';
 import {deleteVerifiedFolderDuplicate,allowedDuplicateRoots} from './duplicate-cleanup.mjs';
 import {isIP} from 'node:net';
 
@@ -70,16 +70,25 @@ async function walk(root,found,force=false,onFile=()=>{}){
  }
 }
 let scanning=false;
-async function scan(){
- if(scanning)return;scanning=true;
- for(const root of activeRoots())folderProgress.set(root,{state:'pending',processed:0,total:0,percent:null});
+async function scan(onlyRoot=''){
+ if(scanning)return false;
+ // New mount registrations and refresh requests must refer to a current root.
+ if(onlyRoot&&!activeRoots().includes(onlyRoot))return false;
+ scanning=true;
+ const requestedRoots=onlyRoot?[onlyRoot]:activeRoots();
+ for(const root of requestedRoots)folderProgress.set(root,{state:'pending',processed:0,total:0,percent:null});
  let scanRoot='';
  try{
   let token=persisted.token;
   try{const r=await fetch(worker+'/api/internal/folder-rescan-token',{headers:{'x-scanner-secret':secret},signal:AbortSignal.timeout(5000)});if(r.ok)token=String((await r.json()).token||'');}catch{}
+  // A global rescan token always rebuilds every root, even if the admin had
+  // requested one folder. Advancing the token after a partial rebuild would
+  // leave other folders' metadata stale.
   const force=token!==persisted.token;
-  const found=new Map();
-  for(const root of activeRoots()){
+  const roots=force?activeRoots():requestedRoots;
+  if(force)for(const root of roots)folderProgress.set(root,{state:'pending',processed:0,total:0,percent:null});
+  const found=scanBaseline(persisted.tracks,catalogue,force?'':onlyRoot);
+  for(const root of roots){
    scanRoot=root;
    folderProgress.set(root,{state:'counting',processed:0,total:0,percent:null});
    const total=await countAudioFiles(root);
@@ -89,7 +98,7 @@ async function scan(){
     processed++;
     folderProgress.set(root,{state:'scanning',processed,total,percent:total?Math.min(100,Math.round(processed*100/total)):100});
    });
-   folderProgress.set(root,{state:'complete',processed,total,percent:100});
+   folderProgress.set(root,{state:'indexing',processed,total,percent:100});
   }
   // Never commit the cache until all changed tracks were acknowledged; a failed
   // database write must be retried on the next directory poll.
@@ -101,8 +110,10 @@ async function scan(){
   for(const id of catalogue.keys())if(!found.has(id))covers.delete(id);
   if(changed.length||force||found.size!==persisted.tracks.size){await saveFileIndex(cacheFile,found,token);persisted={token,tracks:new Map(found)};}
   catalogue.clear();for(const [id,t] of found)catalogue.set(id,t);
-  console.log('Scanned',catalogue.size,'server-folder songs; changed',changed.length);
+  for(const root of roots){const p=folderProgress.get(root);if(p?.state==='indexing')folderProgress.set(root,{...p,state:'complete'});}
+  console.log('Scanned',roots.join(','),catalogue.size,'server-folder songs; changed',changed.length);
  }catch(e){if(scanRoot){const previous=folderProgress.get(scanRoot)||{};folderProgress.set(scanRoot,{...previous,state:'error',error:String(e.message||e).slice(0,160)});}console.error('Scanner error',e);}finally{scanning=false;}
+ return true;
 }
 const fingerprintsEndpoint=worker+'/api/internal/fingerprint-index';
 const scannerHeaders={'content-type':'application/json','x-scanner-secret':secret};
@@ -281,6 +292,21 @@ const server=http.createServer(async(req,res)=>{
     await saveFileIndex(cacheFile,persisted.tracks,persisted.token);}
    respond(200,{ok:true});
   }catch(e){respond(409,{error:String(e.message||e).slice(0,220)});}return;
+ }
+ if(u.pathname==='/_internal/music-folders/refresh'){
+   if(!secret||req.headers['x-scanner-secret']!==secret){res.writeHead(403);res.end();return;}
+   const send=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));};
+   if(req.method!=='POST'){send(405,{error:'Method not allowed'});return;}
+   if(scanning){send(409,{error:'Another music-folder scan is already running. Try again when it finishes.'});return;}
+   try{
+     let buf='';for await(const chunk of req){buf+=chunk;if(buf.length>2048)throw Error('Request too large');}
+     const body=JSON.parse(buf),folder=validMusicRoot(body?.path);
+     if(!folder||!activeRoots().includes(folder))throw Error('Choose a registered music folder.');
+     await verifyMusicRoot(folder);
+     // scan() takes the scanner lock synchronously before its first await.
+     void scan(folder);
+     send(202,{ok:true,started:true,path:folder});
+   }catch(e){send(400,{error:String(e.message||e).slice(0,250)});}return;
  }
  if(u.pathname==='/_internal/music-folders'){
    if(!secret||req.headers['x-scanner-secret']!==secret){res.writeHead(403);res.end();return;}

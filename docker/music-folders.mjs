@@ -47,3 +47,17 @@ export async function optionalDmxDownloadsRoot({fsApi=fs}={}){
   try{return await verifyMusicRoot('/dmx-wasp-downloads',{fsApi});}
   catch{return '';}
 }
+
+// Keep other mounts' indexed tracks intact when an administrator refreshes
+// just one directory. Prefix comparisons must not confuse /music and /music2.
+export function trackInMusicRoot(filePath,root){
+  if(typeof filePath!=='string'||typeof root!=='string')return false;
+  const rel=path.posix.relative(root,filePath);
+  return !!rel && rel!=='.' && rel!=='..' && !rel.startsWith('../') && !path.posix.isAbsolute(rel);
+}
+export function scanBaseline(previous,live,onlyRoot=''){
+  if(!onlyRoot)return new Map();
+  const kept=new Map([...previous,...live]);
+  for(const [id,track] of kept)if(trackInMusicRoot(track.path,onlyRoot))kept.delete(id);
+  return kept;
+}
