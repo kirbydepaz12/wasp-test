@@ -39,16 +39,16 @@ export async function deleteVerifiedFolderDuplicate(payload,{roots=allowedDuplic
   if(live.sha!==sha||live.stat.size!==size)throw Error('File changed since its SHA-256 scan. Refresh duplicates.');
   // A live independently stored upload or a SHA-verified DIFFERENT file must
   // survive. Database rows alone cannot establish the last-copy guarantee.
-  let surviving=uploadSurvives===true;
+  let surviving=uploadSurvives===true,survivingPath='';
   if(!surviving){
    for(const alt of alternatePaths){
     const altRoot=rootForFile(alt,[...roots,'/music']);
     if(alt===full||!altRoot)continue;
-    try{if((await verifiedHash(alt,sha,{root:altRoot})).sha===sha){surviving=true;break;}}catch{}
+    try{if((await verifiedHash(alt,sha,{root:altRoot})).sha===sha){surviving=true;survivingPath=alt;break;}}catch{}
    }
   }
   if(!surviving)throw Error('No verified surviving duplicate. Last copy protected.');
   await fs.unlink(full);
-  return {ok:true,path:full};
+  return {ok:true,path:full,survivingPath,uploadSurvives:surviving&&!survivingPath};
  }finally{busy=false;}
 }

@@ -6,7 +6,7 @@
 <meta name="robots" content="noindex">
 <title>Admin · WASP</title>
 <link rel="icon" id="favicon" href="/wasp-icon.png">
-<link rel="stylesheet" href="/style.css?v=18.4.0d">
+<link rel="stylesheet" href="/style.css?v=18.4.0f">
 </head>
 <body style="--ph:0px;padding-bottom:0">
 
@@ -91,6 +91,11 @@
     <!-- Storage: SHA-256 duplicate review and safe cleanup -->
     <section class="pane hidden" id="s-duplicates">
       <h1>Duplicate management</h1>
+      <div class="tabs sub" role="tablist" aria-label="Duplicate management views">
+        <button type="button" class="tab active" id="duplicateExactTab" aria-selected="true">Exact duplicates</button>
+        <button type="button" class="tab" id="duplicateFilenameTab" aria-selected="false">File name</button>
+      </div>
+      <section id="duplicateExactPanel">
       <div class="card">
         <h2>SHA-256 folder scan</h2>
         <p class="muted">Hashes existing /music files read-only and compares them with web uploads. Exact file bytes only; no audio rewriting or renaming. Scheduled scans are configured under Network → Crons.</p>
@@ -108,6 +113,22 @@
         <div id="duplicateList">Open this page to review duplicate groups.</div>
         <p class="msg" id="duplicateMsg" role="status"></p>
       </div>
+      </section>
+      <section id="duplicateFilenamePanel" hidden>
+        <div class="card">
+          <h2>Search folder music by filename</h2>
+          <p class="muted">Search exact stored filenames, including (1), (2), (3). Red results have no verified identical SHA-256 copy and are never eligible for deletion. Only authorized writable mounts allow cleanup.</p>
+          <div class="form" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <input type="search" id="duplicateFilenameQuery" placeholder="Filename, e.g. (1)" aria-label="Search music file names" style="flex:1;min-width:220px">
+            <button class="btn ghost" type="button" id="duplicateFilenameSearch">Search file names</button>
+            <button class="btn danger" type="button" id="duplicateFilenameBulk" disabled>Bulk delete eligible results</button>
+          </div>
+          <p class="muted" id="duplicateFilenameSummary">Search filenames after a SHA-256 scan. Results are limited per page.</p>
+          <div id="duplicateFilenameResults"></div>
+          <button class="btn ghost" type="button" id="duplicateFilenameMore" hidden>Load more matches</button>
+          <p class="msg" id="duplicateFilenameMsg" role="status"></p>
+        </div>
+      </section>
     </section>
 
     <!-- Add music -->
@@ -486,9 +507,9 @@
           <div class="form" style="justify-content:space-between"><strong>Pull telemetry now</strong><button class="btn ghost" type="button" id="telemetrySelectAll">Select all peers</button></div>
           <p class="muted">Select administrator-connected peers to import their confirmed listening events into this server's HIVE totals. Already imported plays are never counted twice. Automatic sharing and synchronization in Crons remain unchanged.</p>
           <div id="telemetryPeerChoices" class="telemetry-peer-choices" aria-label="Connected peers">Open this tab to load peers.</div>
-          <div class="form" style="margin-top:12px"><button class="btn" type="button" id="telemetryPullSelected">Pull telemetry from selected peers now</button><button class="btn ghost" type="button" id="telemetryRefreshPeers">Refresh peers</button><button class="btn ghost" type="button" id="telemetryRecalculate">Update current telemetry</button></div>
+          <div class="form" style="margin-top:12px"><button class="btn" type="button" id="telemetryPullSelected">Pull telemetry from selected peers now</button><button class="btn secondary" type="button" id="telemetryPullInteractions">Pull hearts and stars from selected peers</button><button class="btn ghost" type="button" id="telemetryRefreshPeers">Refresh peers</button><button class="btn ghost" type="button" id="telemetryRecalculate">Update current telemetry</button></div>
           <progress id="telemetryPullProgress" max="100" value="0" style="width:100%;margin-top:8px" hidden></progress>
-          <p id="telemetryPullStatus" class="msg" role="status" aria-live="polite"></p><p id="telemetryRecalculateStatus" class="msg" role="status" aria-live="polite"></p>
+          <p class="muted">Peer interaction import saves aggregate public counts only. Repeated pulls update snapshots instead of duplicating votes. No individual users or voter IDs are transferred.</p><p id="telemetryInteractionsStatus" class="msg" role="status"></p><p id="telemetryPullStatus" class="msg" role="status" aria-live="polite"></p><p id="telemetryRecalculateStatus" class="msg" role="status" aria-live="polite"></p>
         </div></div>
         <div class="card"><h2>Telemetry &amp; Metadata</h2><p class="muted">Enrich existing and new listening history in bounded batches. No metadata API is called when listeners open Telemetry. API keys stay on this server.</p>
           <form id="metadataForm" class="metadata-form" autocomplete="off">
@@ -758,6 +779,6 @@
     <div class="form" style="justify-content:flex-end"><button class="btn ghost" type="button" id="cCancel">Cancel</button><button class="btn danger solid" id="cGo" type="submit" disabled>Delete everything</button></div>
   </form>
 </dialog>
-<script type="module" src="/admin.js?v=18.4.0d"></script>
+<script type="module" src="/admin.js?v=18.4.0f"></script>
 </body>
 </html>

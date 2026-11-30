@@ -1349,3 +1349,27 @@ body.sidebar-collapsed .nav-notice-dot.notice-compact{display:block;position:abs
 .folder-scan-progress{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:180px}.folder-scan-progress progress{width:190px;max-width:100%;height:10px}.folder-scan-progress small{font-size:11px;color:var(--muted,#aaa)}
 
 .track-location-dialog{border:1px solid #373737;border-radius:16px;background:#211f1f;color:#f7f7f7;padding:0;width:min(860px,95vw);max-height:85vh}.track-location-dialog::backdrop{background:rgba(0,0,0,.74)}.track-location-content{padding:24px;overflow:auto;max-height:85vh}.track-location-path{font-family:monospace;overflow-wrap:anywhere;font-size:12px;margin-top:6px}.track-location-good{color:#b9e970}.track-location-bad{color:#f88}
+
+/* v18.4.0f: year-banded complete discography and accessible sort direction. */
+.artist-decade-section{margin:12px 0 28px;min-width:0}
+.artist-decade-heading{font-size:17px;font-weight:750;margin:4px 0 14px;padding-bottom:6px;border-bottom:1px solid var(--line2);color:var(--text)}
+.artist-decade-section .artist-releases{margin-top:0}
+.artist-sort-reverse{min-width:36px;font-size:15px;font-weight:750}
+/* Automatically reveal clipped Now Playing titles, pausing and showing the full
+   value beside the cursor on hover. */
+.player-title-window{display:block;min-width:0;overflow:hidden;max-width:100%;white-space:nowrap;cursor:default}
+.player-title-window #pt{display:inline-block;white-space:nowrap;max-width:none!important;overflow:visible;vertical-align:top}
+.player-title-window #pt.player-title-moving{animation:wasp-title-pan var(--title-duration,10s) ease-in-out infinite alternate}
+.player-title-window:hover #pt.player-title-moving{animation-play-state:paused}
+@keyframes wasp-title-pan{0%,11%{transform:translateX(0)}89%,100%{transform:translateX(var(--title-travel,0px))}}
+.player-title-follow-tip{position:fixed;z-index:2000;background:#262626;color:#fff;border:1px solid #6b6b6b;border-radius:7px;padding:7px 10px;box-shadow:0 4px 14px #0008;max-width:min(540px,85vw);font-size:12px;overflow-wrap:anywhere;pointer-events:none}
+.player-title-follow-tip[hidden]{display:none}
+@media(prefers-reduced-motion:reduce){.player-title-window #pt.player-title-moving{animation:none;overflow:hidden;max-width:100%!important;text-overflow:ellipsis}}
+
+/* Duplicate filename search distinguishes byte-unique files from removable copies. */
+.filename-unique{background:rgba(220,40,47,.10);border-left:3px solid #ed5050}
+.filename-unique td:first-child b{color:#ff7777}
+.filename-path,.filename-reason{display:block;overflow-wrap:anywhere;max-width:650px;margin-top:3px}
+.filename-copy td:first-child b{color:var(--text)}
+#duplicateFilenameResults table{width:100%;border-collapse:collapse}
+#duplicateFilenameResults th,#duplicateFilenameResults td{padding:10px;border-bottom:1px solid var(--line2);text-align:left;vertical-align:middle}

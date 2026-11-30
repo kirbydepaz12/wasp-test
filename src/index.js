@@ -1,3 +1,4 @@
+import {localInteractionExport} from './peer-interaction-export.js';
 import {ensureAdminOperations, startAdminOperation, finishAdminOperation, clearAdminLog, readAdminLog, parseAdminCursor, readAdminProcesses} from './admin-operations.js';
 import {metadataAdmin, metadataFeed, runMetadata, rememberFileFacts, rememberPicardFacts} from './hive-metadata.js';
 import {metadataBankApi} from './metadata-bank.js';
@@ -16,12 +17,14 @@ import {autoRecreateMatch,recreateCandidates} from './collection-recreate.js';
 import {readDelists,markDelisted,evaluateDelist,addDelist,removeDelist,setDelistVisibility,suggestDelists} from "./delists.js";
 import {parseAlbumReactionKey} from "../public/album-reactions.mjs";
 import {dmxAdminApi,pushPendingDmx} from "./dmx-push.js";
+import {searchFilenameDuplicates,writableDuplicateRoots} from './filename-duplicates.js';
+import {ensurePeerInteractionSchema,pullPeerInteractionSnapshot,peerStarRankingRows} from './peer-interactions.js';
 // Music app Worker: public listening + admin management.
 // Storage: R2 (mp3 files + artwork, binding MUSIC) and D1 (library, playlists, reactions, admin hash, sessions, binding DB).
 
 // Salted PBKDF2 hash of the first-time admin password. Change it from the admin page after first login.
-const BUILD_VERSION = "18.4.0e";
-const BUILD_LABEL = "Duplicate scan reset hotfix";
+const BUILD_VERSION = "18.4.0f";
+const BUILD_LABEL = "Discography, file duplicate cleanup and admin playlist promotion";
 const DEFAULT_SALT = "9756e918a7545f9eec461ee48491018a";
 const DEFAULT_HASH = "539db4ea2054366abc97375b551b16c115622e1a89b8f9cf75cea28345c6ba26";
 
@@ -496,6 +499,29 @@ async function serveAudio(req, env, id) {
     h.set("content-length", String(obj.size));
   }
   return new Response(req.method === "HEAD" ? null : obj.body, { status, headers: h });
+}
+
+// A deletion never changes album or user history. A verified survivor alias
+// keeps older /audio URLs viable after a redundant folder/upload is removed.
+async function ensureDuplicateRouteTable(DB){
+  await DB.prepare('CREATE TABLE IF NOT EXISTS deleted_duplicate_routes(old_id TEXT PRIMARY KEY,new_id TEXT NOT NULL,sha256 TEXT NOT NULL,created_at INTEGER NOT NULL)').run();
+}
+async function rememberDuplicateSurvivor(DB,oldId,newId,sha){
+  if(!/^(?:folder-[a-f0-9]{40}|[a-f0-9-]{36})$/.test(oldId)||
+     !/^(?:folder-[a-f0-9]{40}|[a-f0-9-]{36})$/.test(newId)||oldId===newId||
+     !/^[a-f0-9]{64}$/.test(sha))return;
+  await ensureDuplicateRouteTable(DB);
+  await DB.batch([
+    DB.prepare('INSERT INTO deleted_duplicate_routes(old_id,new_id,sha256,created_at) VALUES(?,?,?,?) ON CONFLICT(old_id) DO UPDATE SET new_id=excluded.new_id,sha256=excluded.sha256,created_at=excluded.created_at').bind(oldId,newId,sha,Date.now()),
+    DB.prepare('UPDATE deleted_duplicate_routes SET new_id=? WHERE new_id=? AND sha256=?').bind(newId,oldId,sha)
+  ]);
+}
+async function duplicateSurvivorId(DB,id){
+  await ensureDuplicateRouteTable(DB);
+  const a=await DB.prepare('SELECT new_id FROM deleted_duplicate_routes WHERE old_id=?').bind(id).first();
+  if(!a)return null;
+  const row=await DB.prepare('SELECT id FROM tracks WHERE id=?').bind(a.new_id).first();
+  return row?.id||null;
 }
 
 // ---------- site settings (name, browser tab, icon, front-page ad) ----------
@@ -2207,6 +2233,42 @@ async function pruneExpiredAnnouncements(DB,now=Date.now()){
   await DB.prepare('DELETE FROM server_announcements WHERE created_at<=?')
     .bind(now-ANNOUNCEMENT_TTL_MS).run();
 }
+// Finalizing an admin Spotify import publishes it to the normal server
+// playlist tables. It never inserts an admin draft into the public user list.
+// Keep the source draft until the server playlist is durably created.
+async function publishAdminImportedPlaylist(env,imp){
+  const DB=env.DB;
+  if(imp.user_id!=='__wasp_admin__')throw Error('Not an administrator draft');
+  const source=await DB.prepare('SELECT id,name,cover_v,cover_mode FROM user_playlists WHERE id=? AND user_id=?')
+    .bind(imp.playlist_id,'__wasp_admin__').first();
+  if(!source)throw Error('Administrator draft not found');
+  const refs=(await DB.prepare('SELECT track_id,added_at FROM user_playlist_tracks WHERE playlist_id=? ORDER BY added_at,rowid').bind(source.id).all()).results;
+  let name=source.name;
+  for(let n=2;n<1000;n++){
+    if(!(await DB.prepare('SELECT 1 FROM playlists WHERE name=? COLLATE NOCASE').bind(name).first()))break;
+    name=source.name.slice(0,69)+' ('+n+')';
+  }
+  const id=crypto.randomUUID(),at=Date.now();
+  // Cover copying happens before the DB move. A failed copy can be retried
+  // without publishing a cover-less playlist.
+  const cover=await env.MUSIC.get('art/user-playlist/'+source.id).catch(()=>null);
+  if(cover){
+    const data=await cover.arrayBuffer();
+    await env.MUSIC.put('art/playlist/'+id,data,{httpMetadata:{contentType:cover.httpMetadata?.contentType||'image/jpeg'}});
+  }
+  try{
+    await DB.batch([
+      DB.prepare('INSERT INTO playlists(id,name,created_at,cover_v) VALUES(?,?,?,?)').bind(id,name,at,cover?at:0),
+      ...refs.map((ref,i)=>DB.prepare('INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,added_at) VALUES(?,?,?)').bind(id,ref.track_id,at+i)),
+      DB.prepare('DELETE FROM spotify_user_imports WHERE id=? AND user_id=?').bind(imp.id,'__wasp_admin__'),
+      DB.prepare('DELETE FROM user_playlist_tracks WHERE playlist_id=?').bind(source.id),
+      DB.prepare('DELETE FROM user_playlists WHERE id=? AND user_id=?').bind(source.id,'__wasp_admin__')
+    ]);
+  }catch(error){if(cover)await env.MUSIC.delete('art/playlist/'+id).catch(()=>{});throw error;}
+  await env.MUSIC.delete('art/user-playlist/'+source.id).catch(()=>{});
+  return {id,name,tracks:refs.length};
+}
+
 async function api(req, env, url, ctx) {
   const path = url.pathname;
   const m = req.method;
@@ -2248,6 +2310,13 @@ async function api(req, env, url, ctx) {
   }
   // Docker gateways use an authenticated loopback check before serving
   // read-only folder bytes and each peer-relayed audio request.
+  if(path==='/api/internal/duplicate-route'&&m==='GET'){
+    if(!env.SCANNER_SECRET||req.headers.get('x-scanner-secret')!==env.SCANNER_SECRET)return json({error:'Forbidden'},403);
+    const id=clean(url.searchParams.get('id'),100);
+    if(!/^folder-[a-f0-9]{40}$/.test(id))return json({error:'Invalid source ID'},400);
+    const survivor=await duplicateSurvivorId(DB,id);
+    return survivor?json({id:survivor}):json({error:'No verified surviving route'},404);
+  }
   if(path==='/api/internal/delist/check'&&m==='GET'){
     if(!env.SCANNER_SECRET||req.headers.get('x-scanner-secret')!==env.SCANNER_SECRET)
       return json({error:'Forbidden'},403);
@@ -2349,6 +2418,19 @@ async function api(req, env, url, ctx) {
     if(info?.role!=='admin')return json({error:'Administrator required'},403);
     const peers=(await DB.prepare('SELECT id,name,url,last_ok,last_error FROM peers ORDER BY added_at').all()).results;
     return json({peers:peers.map(p=>({id:p.id,name:p.name||p.url,url:p.url,last_ok:p.last_ok||null,last_error:p.last_error||null}))});
+  }
+  if(path==='/api/admin/telemetry/interactions/pull'&&m==='POST'){
+    const who=await sessionInfo(req,env);if(who?.role!=='admin')return json({error:'Administrator required'},403);
+    const b=await req.json().catch(()=>({}));
+    if(!Array.isArray(b.peers)||!b.peers.length||b.peers.length>5||b.peers.some(p=>typeof p!=='string'))return json({error:'Select 1–5 managed peers.'},400);
+    const approved=new Set((await DB.prepare('SELECT url FROM peers').all()).results.map(p=>p.url));
+    if(b.peers.some(p=>!approved.has(p)))return json({error:'Only administrator-approved peers may be imported.'},403);
+    const results=[];
+    for(const peer of new Set(b.peers)){
+      try{results.push(await pullPeerInteractionSnapshot(DB,peer));}
+      catch(error){results.push({origin:peer,error:String(error.message||error).slice(0,180)});}
+    }
+    return json({ok:results.every(r=>!r.error),results});
   }
   // Recalculate this server's telemetry from the retained confirmed-play ledger.
   // This is deliberately distinct from importing more plays from HIVE peers.
@@ -2754,17 +2836,18 @@ async function api(req, env, url, ctx) {
   }
   if (path === "/api/user/peer-tracks" && m === "GET") {
     const auth = await sessionInfo(req, env);
-    if (!auth || auth.role !== "user") return json({error:"Sign in required."},401);
+    if (!auth || !['user','admin'].includes(auth.role)) return json({error:"Sign in required."},401);
+    const ownerId=auth.role==='admin'?'__wasp_admin__':auth.user_id;
     const playlistId=clean(url.searchParams.get('playlist_id'),100);
     const sql=playlistId
       ?"SELECT DISTINCT r.ref AS id, r.origin, r.remote_id, r.title, r.artist, r.album, r.duration, r.cover_url FROM peer_track_refs r JOIN user_playlist_tracks l ON l.track_id=r.ref JOIN user_playlists p ON p.id=l.playlist_id WHERE p.user_id=? AND p.id=?"
       :"SELECT DISTINCT r.ref AS id, r.origin, r.remote_id, r.title, r.artist, r.album, r.duration, r.cover_url FROM peer_track_refs r JOIN user_playlist_tracks l ON l.track_id=r.ref JOIN user_playlists p ON p.id=l.playlist_id WHERE p.user_id=?";
-    const {results}=await (playlistId?DB.prepare(sql).bind(auth.user_id,playlistId):DB.prepare(sql).bind(auth.user_id)).all();
+    const {results}=await (playlistId?DB.prepare(sql).bind(ownerId,playlistId):DB.prepare(sql).bind(ownerId)).all();
     return json(results);
   }
   if (path === "/api/peer-track-ref" && m === "POST") {
     const auth = await sessionInfo(req, env);
-    if (!auth || auth.role !== "user") return json({error:"Sign in required."},401);
+    if (!auth || !['user','admin'].includes(auth.role)) return json({error:"Sign in required."},401);
     const b = await req.json().catch(() => ({}));
     const origin = clean(b.origin, 250).replace(/\/$/, ""), remoteId = clean(b.id, 100);
     const peer = await knownPeer(DB,origin);
@@ -2811,6 +2894,19 @@ async function api(req, env, url, ctx) {
       const out = { artist: Object.create(null), album: Object.create(null), playlist: Object.create(null), playlist_meta: [] };
       for (const r of results) if (out[r.kind]) out[r.kind][r.entity] = { hearts: r.hearts, likes: r.likes, dislikes: r.dislikes };
       out.playlist_meta = (await DB.prepare("SELECT id,origin,name,kind,cover_url,username,track_count FROM voted_playlist_cache").all()).results;
+      try{
+        await ensurePeerInteractionSchema(DB);
+        const imported=(await DB.prepare(`SELECT origin,type,item_key,hearts FROM peer_interaction_snapshots
+          WHERE type IN ('artist','album','playlist') AND hearts>0 LIMIT 1500`).all()).results;
+        for(const r of imported){
+          // Server-playlist identifiers are local to a peer, unlike artist and
+          // album names. Prefix before merging so unrelated peers cannot
+          // accidentally share the same playlist reaction identity.
+          const key=r.type==='playlist'?r.origin+'|'+r.item_key:r.item_key;
+          const data=out[r.type][key]||{hearts:0,likes:0,dislikes:0};
+          data.hearts+=Number(r.hearts)||0;out[r.type][key]=data;
+        }
+      }catch{}
       return json(out, 200, { "cache-control": "no-cache" });
     } catch {
       return json({ artist: {}, album: {}, playlist: {}, playlist_meta: [] }, 200, { "cache-control": "no-cache" });
@@ -2978,6 +3074,7 @@ async function api(req, env, url, ctx) {
   // v18.0.8: star-ranked public charts. Use aggregates only; never expose
   // voter identifiers or private user playlist IDs. Peer keys must belong to
   // an explicitly registered server. Sum of stars is the ranking score.
+  if(path==='/api/interactions/export' && m==='GET')return json(await localInteractionExport(DB),200,{'cache-control':'no-store'});
   if(path==='/api/stars/rankings' && m==='GET'){
     const type=clean(url.searchParams.get('type'),20);
     const least=url.searchParams.get('sort')==='least';
@@ -2990,10 +3087,21 @@ async function api(req, env, url, ctx) {
       const rows=(await DB.prepare(`SELECT target_key AS key,COALESCE(SUM(stars),0) AS score,COUNT(*) AS votes,ROUND(AVG(stars),2) AS average
         FROM star_votes WHERE target_type=? ${visible} GROUP BY target_key
         ORDER BY score ${least?'ASC':'DESC'},votes ${least?'ASC':'DESC'},average ${least?'ASC':'DESC'},target_key ASC LIMIT 100`).bind(type).all()).results||[];
-      return json({items:rows});
+      const imported=await peerStarRankingRows(DB,type).catch(()=>[]);
+      const merge=new Map(rows.map(r=>[r.key,{...r}]));
+      for(const r of imported){
+        const row=merge.get(r.key)||{key:r.key,score:0,votes:0,average:0};
+        row.score+=Number(r.score)||0;row.votes+=Number(r.votes)||0;
+        row.average=row.votes?Math.round(row.score/row.votes*100)/100:0;
+        merge.set(r.key,row);
+      }
+      return json({items:[...merge.values()].sort((a,b)=>least?a.score-b.score||a.votes-b.votes:b.score-a.score||b.votes-a.votes).slice(0,100)});
     }catch(e){
       // Fresh installations may not yet have received their first star vote.
-      if(/no such table:\s*star_votes/i.test(String(e?.message||e)))return json({items:[]});
+      if(/no such table:\s*star_votes/i.test(String(e?.message||e))){
+        const imported=await peerStarRankingRows(DB,type).catch(()=>[]);
+        return json({items:imported.sort((a,b)=>least?a.score-b.score:b.score-a.score).slice(0,100)});
+      }
       throw e;
     }
   }
@@ -3103,6 +3211,18 @@ async function api(req, env, url, ctx) {
       for(const row of results)for(const kind of ['heart','like','dislike'])
         if(own.has(row.id+'|'+kind))row['my_'+kind]=1;
     }
+    // Persisted source-server hearts are additive to votes made here, but
+    // source snapshots are replaced on each pull (not replayed per visitor).
+    try{
+      await ensurePeerInteractionSchema(DB);
+      const imported=(await DB.prepare(`SELECT origin,item_key AS remote_id,hearts,title,artist,album,duration,cover_url
+        FROM peer_interaction_snapshots WHERE type='track' AND hearts>0 LIMIT 1000`).all()).results;
+      const index=new Map(results.map((r,i)=>[r.origin+'|'+r.remote_id,i]));
+      for(const row of imported){const key=row.origin+'|'+row.remote_id,i=index.get(key);
+        if(i!==undefined){results[i].hearts=Number(results[i].hearts||0)+Number(row.hearts||0);}
+        else results.push({...row,id:'imported-'+key,likes:0,dislikes:0,my_heart:0,my_like:0,my_dislike:0});
+      }
+    }catch(error){console.warn('Peer interaction cache unavailable',String(error.message).slice(0,90));}
     return json(results);
   }
   if (path === "/api/peer-react" && m === "POST") {
@@ -3256,7 +3376,15 @@ async function api(req, env, url, ctx) {
     return json({ authenticated: !!u, admin: false, role: "user", username: u?.username || "", publish_notice:!!notice });
   }
 
-  const auth = await sessionInfo(req, env);
+  // An administrator can use only playlist-related user workflows as a
+  // separate private draft namespace. No regular user is impersonated and
+  // account/profile/user-publishing actions still require a real user login.
+  const originalAuth = await sessionInfo(req, env);
+  const adminPlaylistPath = path==='/api/user/peer-tracks' || path==='/api/peer-track-ref' ||
+    path.startsWith('/api/user/playlists') || path.startsWith('/api/user/spotify-import');
+  const auth = originalAuth?.role==='admin' && adminPlaylistPath
+    ? {...originalAuth,role:'user',user_id:'__wasp_admin__',wasp_admin:true}
+    : originalAuth;
   // Retain the v18.1.0 user-only endpoint for older clients. New public
   // clients subscribe to /api/announcements and do not need a login.
   if (path === '/api/user/announcements' && m === 'GET'){
@@ -3364,6 +3492,15 @@ async function api(req, env, url, ctx) {
       // Public Spotify embed may contain only the first 50 or 100 tracks.
       // Never claim the entire Spotify playlist is complete when truncated.
       if(info.partial&&!forced)return json({error:'Spotify exposed only part of this playlist. Completion is blocked until a complete song list can be retrieved.',...info},409);
+      // Administrator imports are server playlists when marked done; normal
+      // user imports stay user-owned. Promotion occurs before marking complete
+      // so a storage error leaves the draft retryable instead of orphaned.
+      if(auth.wasp_admin){
+        try{
+          const published=await publishAdminImportedPlaylist(env,imp);
+          return json({ok:true,...info,state:'complete',promoted:true,server_playlist_id:published.id,server_name:published.name});
+        }catch(error){return json({error:'Could not publish server playlist: '+String(error.message).slice(0,160)},503);}
+      }
       await DB.prepare("UPDATE spotify_user_imports SET state='complete',updated_at=?,completed_partial=? WHERE id=?")
         .bind(Date.now(),forced&&(info.missing>0||info.partial)?1:0,imp.id).run();
       return json({ok:true,...info,state:'complete'});
@@ -3490,14 +3627,14 @@ async function api(req, env, url, ctx) {
       const b = await req.json().catch(() => ({})), name = clean(b.name, 80);
       if (!name) return json({ error: "Playlist name is required." }, 400);
       const id = crypto.randomUUID();
-      try { await DB.prepare("INSERT INTO user_playlists (id,user_id,name,is_public,created_at) VALUES (?,?,?,?,?)").bind(id,auth.user_id,name,b.is_public?1:0,Date.now()).run(); }
+      try { await DB.prepare("INSERT INTO user_playlists (id,user_id,name,is_public,created_at) VALUES (?,?,?,?,?)").bind(id,auth.user_id,name,auth.wasp_admin?0:(b.is_public?1:0),Date.now()).run(); }
       catch { return json({ error: "You already have a playlist with that name." }, 409); }
-      return json({ id, name, is_public: !!b.is_public, tracks: [] }, 201);
+      return json({ id, name, is_public: !auth.wasp_admin&&!!b.is_public, tracks: [] }, 201);
     }
     if ((x = path.match(/^\/api\/user\/playlists\/([\w-]+)$/)) && m === "PATCH") {
       const b = await req.json().catch(() => ({}));
       if (b.cover_mode !== undefined && !["copied","mosaic"].includes(b.cover_mode))return json({error:"Invalid cover mode."},400);
-      const r = await DB.prepare("UPDATE user_playlists SET name = COALESCE(?,name), is_public = COALESCE(?,is_public), cover_mode = COALESCE(?,cover_mode) WHERE id = ? AND user_id = ?").bind(b.name ? clean(b.name,80) : null, b.is_public === undefined ? null : (b.is_public?1:0), b.cover_mode ?? null, x[1], auth.user_id).run();
+      const r = await DB.prepare("UPDATE user_playlists SET name = COALESCE(?,name), is_public = COALESCE(?,is_public), cover_mode = COALESCE(?,cover_mode) WHERE id = ? AND user_id = ?").bind(b.name ? clean(b.name,80) : null, auth.wasp_admin ? 0 : (b.is_public === undefined ? null : (b.is_public?1:0)), b.cover_mode ?? null, x[1], auth.user_id).run();
       return json({ ok: true });
     }
     // Atomic bulk track updates, with ownership + track validation before any write.
@@ -4386,6 +4523,14 @@ async function api(req, env, url, ctx) {
     await DB.prepare("INSERT INTO settings(key,value) VALUES('fingerprint_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify({state:"queued",total:0,scanned:0,changed:0,updated_at:Date.now()})).run();
     return json({ok:true,request});
   }
+  if(path==='/api/admin/duplicates/filenames' && m==='GET'){
+    try{
+      const results=await searchFilenameDuplicates(DB,{query:url.searchParams.get('q'),
+        roots:writableDuplicateRoots(env.WASP_DUPLICATE_WRITABLE_ROOTS),runtime:env.WASP_RUNTIME,
+        offset:url.searchParams.get('offset')});
+      return json(results);
+    }catch(error){return json({error:String(error.message).slice(0,180)},400);}
+  }
   if(path==="/api/admin/duplicates" && m==="GET") {
     const status=(await DB.prepare("SELECT value FROM settings WHERE key='fingerprint_status'").first())?.value;
     // Exact-byte duplicates.  Upload objects and server-folder files are distinct
@@ -4434,6 +4579,13 @@ async function api(req, env, url, ctx) {
         body:JSON.stringify({full:row.source_path,sha:row.sha256,size:Number(row.size),alternatePaths:otherPaths,uploadSurvives}),
         signal:AbortSignal.timeout(25000)});
       const answer=await r.json();if(!r.ok)return json({error:answer.error||'Folder cleanup refused.'},409);
+      let survivor='';
+      if(answer.surviving_path){
+        survivor=(await DB.prepare('SELECT track_id FROM file_fingerprints WHERE source_path=? AND sha256=? AND track_id<>?').bind(answer.surviving_path,row.sha256,id).first())?.track_id||'';
+      }else if(uploadSurvives){
+        for(const t of uploaded){if(await env.MUSIC.head(t.id).catch(()=>null)){survivor=t.id;break;}}
+      }
+      if(survivor)await rememberDuplicateSurvivor(DB,id,survivor,row.sha256).catch(e=>console.warn('Unable to save duplicate route',e.message));
       await DB.batch([DB.prepare('DELETE FROM file_fingerprints WHERE track_id=? AND sha256=?').bind(id,row.sha256),
         DB.prepare('DELETE FROM track_artist_map WHERE track_id=?').bind(id),
         DB.prepare('DELETE FROM tracks WHERE id=? AND hash IS NULL').bind(id)]);
@@ -4464,6 +4616,16 @@ async function api(req, env, url, ctx) {
     }
     const refs=await DB.prepare("SELECT (SELECT COUNT(*) FROM playlist_tracks WHERE track_id=?)+(SELECT COUNT(*) FROM user_playlist_tracks WHERE track_id=?)+(SELECT COUNT(*) FROM reactions WHERE track_id=?)+(SELECT COUNT(*) FROM user_song_reactions WHERE track_id=?) AS n").bind(track.id,track.id,track.id,track.id).first();
     if(refs.n || Number(track.plays)>0)return json({error:"This upload has plays, reactions or playlist references. Preserve it to avoid losing user data."},409);
+    // Verify the selected audio survivor exists before recording a playback
+    // alias. Folder-only survivor requires a fresh complete fingerprint scan.
+    let survivor='';
+    const otherUploads=(await DB.prepare('SELECT id FROM tracks WHERE hash=? AND id<>? LIMIT 10').bind(track.hash,track.id).all()).results;
+    for(const t of otherUploads){if(await env.MUSIC.head(t.id).catch(()=>null)){survivor=t.id;break;}}
+    if(!survivor){
+      const row=await DB.prepare('SELECT track_id FROM file_fingerprints WHERE sha256=? LIMIT 1').bind(track.hash).first();
+      survivor=row?.track_id||'';
+    }
+    if(survivor)await rememberDuplicateSurvivor(DB,track.id,survivor,track.hash).catch(e=>console.warn('Unable to save duplicate route',e.message));
     await env.MUSIC.delete(track.id);
     await DB.batch([DB.prepare("DELETE FROM track_artist_map WHERE track_id=?").bind(track.id),DB.prepare("DELETE FROM tracks WHERE id=? AND hash=?").bind(track.id,track.hash)]);
     await touchCatalogue(DB);
@@ -4901,10 +5063,16 @@ export default {
         const h=new Headers();obj.writeHttpMetadata(h);h.set("cache-control","public, max-age=3600");return withCors(new Response(obj.body,{headers:h}),share);
       }
       if (url.pathname.startsWith("/audio/")) {
-        const id=url.pathname.slice(7),track=await env.DB.prepare('SELECT id,title,artist,artists FROM tracks WHERE id=?').bind(id).first();
+        const id=url.pathname.slice(7);
+        let track=await env.DB.prepare('SELECT id,title,artist,artists FROM tracks WHERE id=?').bind(id).first();
+        if(!track){
+          const newId=await duplicateSurvivorId(env.DB,id).catch(()=>null);
+          if(newId)track=await env.DB.prepare('SELECT id,title,artist,artists FROM tracks WHERE id=?').bind(newId).first();
+        }
         if(!track)return new Response('Track unavailable',{status:404,headers:{'cache-control':'no-store'}});
         if(evaluateDelist(track,await readDelists(env.DB)))return new Response('Delisted on this WASP server',{status:451,headers:{'cache-control':'no-store'}});
-        return withCors(await serveAudio(req, env, id), share);
+        if(track.id.startsWith('folder-'))return Response.redirect(new URL('/audio/'+track.id,req.url).href,307);
+        return withCors(await serveAudio(req, env, track.id), share);
       }
       if (["/art/album", "/art/artist", "/art/track", "/art/playlist"].includes(url.pathname)) return withCors(await serveArt(env, url), share);
       if (url.pathname.startsWith("/api/")) {

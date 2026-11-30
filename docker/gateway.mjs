@@ -291,7 +291,7 @@ const server=http.createServer(async(req,res)=>{
    const item=[...catalogue.values()].find(x=>x.path===result.path);
    if(item){catalogue.delete(item.id);covers.delete(item.id);persisted.tracks.delete(item.id);
     await saveFileIndex(cacheFile,persisted.tracks,persisted.token);}
-   respond(200,{ok:true});
+   respond(200,{ok:true,surviving_path:result.survivingPath||'',upload_survives:result.uploadSurvives===true});
   }catch(e){respond(409,{error:String(e.message||e).slice(0,220)});}return;
  }
 
@@ -365,10 +365,18 @@ const server=http.createServer(async(req,res)=>{
  }
  if(u.pathname==='/api/local/scan'&&req.method==='POST'){res.writeHead(404);res.end();return;}
  if(u.pathname.startsWith('/audio/folder-')){
-  const id=u.pathname.slice(7),t=catalogue.get(id);
-  if(!t){res.writeHead(404);res.end();return;}
+  const id=u.pathname.slice(7);let t=catalogue.get(id),effectiveId=id;
+  if(!t){
+   // A verified duplicate may have been deleted after an older browser or
+   // playlist cached its original ID. Resolve only a server-created alias.
+   try{
+    const route=await fetch(worker+'/api/internal/duplicate-route?id='+encodeURIComponent(id),{headers:{'x-scanner-secret':secret},signal:AbortSignal.timeout(5000),cache:'no-store'});
+    if(route.ok){const j=await route.json();effectiveId=j.id||id;t=catalogue.get(effectiveId);}
+   }catch{}
+   if(!t){res.writeHead(404);res.end();return;}
+  }
   try{
-   const check=await fetch(worker+'/api/internal/delist/check?id='+encodeURIComponent(id),{headers:{'x-scanner-secret':secret},signal:AbortSignal.timeout(5000),cache:'no-store'});
+   const check=await fetch(worker+'/api/internal/delist/check?id='+encodeURIComponent(effectiveId),{headers:{'x-scanner-secret':secret},signal:AbortSignal.timeout(5000),cache:'no-store'});
    if(!check.ok || !(await check.json()).allowed){res.writeHead(451,{'cache-control':'no-store'});res.end('Unavailable on this WASP server');return;}
   }catch{res.writeHead(503);res.end('Playback policy unavailable');return;}
   streamFile(req,res,t);return;

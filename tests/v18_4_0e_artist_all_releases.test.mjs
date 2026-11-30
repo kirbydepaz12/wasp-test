@@ -54,13 +54,13 @@ test('compilations containing a credited artist retain the other performers; gen
 
 test('browser integrates uncapped release selection and album-detail fallback',()=>{
  const app=readFileSync(new URL('../public/app.js',import.meta.url),'utf8');
- assert.match(app,/visibleArtistDiscography\(state\.releases,state\.type,state\.sort\)/);
+ assert.match(app,/visibleArtistDiscography\(state\.releases,state\.type,state\.sort,state\.reverse\)/);
  assert.doesNotMatch(app,/if\(!state\.full\)releases=releases\.slice\(0,8\)/);
  assert.match(app,/artistDiscographyCatalogue=items/);
  assert.match(app,/completeRelease\.tracks\.length>group\.tracks\.length/);
  assert.match(app,/state\.visible=releases/);
  const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
- assert.match(html,/app\.js\?v=18\.4\.0e/);
+ assert.match(html,/app\.js\?v=18\.4\.0f/);
 });
 
 import {runInNewContext} from 'node:vm';

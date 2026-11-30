@@ -2,7 +2,7 @@ import {mountHomeRSS} from './rss-home.mjs?v=18.3.0f';
 import { radioIds } from "/radio.js";
 import { albumReactionKey } from "/album-reactions.mjs";
 import { buildArtistIndex } from "/artist-index.mjs";
-import { buildArtistDiscography, artistDiscographyTracks, visibleArtistDiscography, artistPopularTracks, featuringArtistPlaylists } from "/artist-discography.mjs?v=18.4.0e";
+import { buildArtistDiscography, artistDiscographyTracks, visibleArtistDiscography, artistPopularTracks, featuringArtistPlaylists } from "/artist-discography.mjs?v=18.4.0f";
 import { QUEUE_KEY, makeQueueSnapshot, parseQueueSnapshot, recoverQueueSnapshot } from "/queue-session.mjs";
 import { createRadioSelection, duplicateCandidates, artistSearchTokens, trackYear, trackGenres, normal } from "/radio-builder.js";
 import { renderSidebarBBCode, legacySidebarToBBCode } from "/sidebar-bbcode.js";
@@ -834,7 +834,7 @@ async function paintSpotifyImportStatus(playlistId){
       try{
         const response=await fetch(`/api/user/spotify-imports/${enc(imp.id)}/${action}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({confirm_partial:action==='complete'&&partial})});
         const j=await response.json();if(!response.ok)throw Error(j.error||'Unable to update playlist');
-        if(action==='complete'){message.textContent='Playlist completed. It remains private unless you publish it.';await load();render();}
+        if(action==='complete'){message.textContent=j.promoted?'Published as a server playlist.':'Playlist completed. It remains private unless you publish it.';await load();if(j.promoted){location.hash='#playlist/'+enc(j.server_playlist_id);}render();}
         else {await load();render();}
       }catch(error){message.textContent=error.message;place.querySelectorAll('button').forEach(b=>b.disabled=false);}
     });
@@ -1523,6 +1523,40 @@ function albumPage(el, artist, album) {
 
 // v18.2.0: the artist landing page keeps the biography/lineup tabs, but
 // makes listening, chronological releases and HIVE playlists the primary view.
+// Keep long player titles readable without allowing them to spill into controls.
+function updatePlayingTitleScroll(){
+  const box=document.getElementById('playerTitleWindow'),text=document.getElementById('pt');
+  if(!box||!text)return;
+  text.classList.remove('player-title-moving');
+  text.style.removeProperty('--title-travel');
+  text.style.removeProperty('--title-duration');
+  const distance=Math.ceil(text.scrollWidth-box.clientWidth);
+  box.dataset.overflow=distance>3?'yes':'no';
+  if(distance>3){
+    text.style.setProperty('--title-travel',`-${distance+6}px`);
+    text.style.setProperty('--title-duration',`${Math.max(7,Math.round(distance/27)+5)}s`);
+    text.classList.add('player-title-moving');
+  }
+}
+if(typeof document!=='undefined'){
+  const titleBox=document.getElementById('playerTitleWindow');
+  if(titleBox){
+    const tip=document.createElement('div');tip.className='player-title-follow-tip';tip.setAttribute('role','tooltip');document.body.appendChild(tip);
+    titleBox.addEventListener('pointermove',e=>{
+      if(titleBox.dataset.overflow!=='yes'){tip.hidden=true;return;}
+      tip.textContent=document.getElementById('pt')?.textContent||'';
+      tip.hidden=false;
+      const w=tip.offsetWidth,h=tip.offsetHeight;
+      tip.style.left=Math.max(8,Math.min(innerWidth-w-8,e.clientX+14))+'px';
+      tip.style.top=Math.max(8,Math.min(innerHeight-h-8,e.clientY+16))+'px';
+    });
+    titleBox.addEventListener('pointerleave',()=>{tip.hidden=true;});
+    tip.hidden=true;
+    if(typeof ResizeObserver==='function')new ResizeObserver(updatePlayingTitleScroll).observe(titleBox);
+    requestAnimationFrame(updatePlayingTitleScroll);
+  }
+}
+
 let artistDiscographyView = null;
 function artistReleaseMarkup(release, index, display, expanded) {
   const cover=art(albumArt(release.coverTrack),release.name);
@@ -1536,13 +1570,20 @@ function artistReleaseMarkup(release, index, display, expanded) {
 function paintArtistDiscography() {
   const state=artistDiscographyView,el=$('#artistDiscography');
   if(!state||!el)return;
-  const releases=visibleArtistDiscography(state.releases,state.type,state.sort);
+  const releases=visibleArtistDiscography(state.releases,state.type,state.sort,state.reverse);
   const controls=`<div class="artist-discography-controls" role="group" aria-label="Discography filters">
     <div class="artist-discography-tabs">${[['all','All'],['albums','Albums'],['singles','Singles & EPs']].map(([k,label])=>`<button type="button" class="pill${state.type===k?' on':''}" data-artist-type="${k}" aria-pressed="${state.type===k}">${label}</button>`).join('')}</div>
     <div class="artist-discography-options"><label>Sort by<select aria-label="Sort discography" data-artist-sort><option value="date"${state.sort==='date'?' selected':''}>Release date</option><option value="name"${state.sort==='name'?' selected':''}>Name</option></select></label>
+    <button type="button" class="pill artist-sort-reverse" data-artist-reverse title="Reverse ${state.sort==='name'?'name':'release date'} order" aria-label="Reverse discography order" aria-pressed="${state.reverse}">${state.reverse?'↑↓':'↓↑'}</button>
     <div role="group" class="artist-view-toggle" aria-label="Discography view"><button type="button" class="pill${state.display==='grid'?' on':''}" data-artist-display="grid" aria-label="Grid view" aria-pressed="${state.display==='grid'}">▦ Grid</button><button type="button" class="pill${state.display==='list'?' on':''}" data-artist-display="list" aria-label="List view" aria-pressed="${state.display==='list'}">☷ List</button></div></div></div>`;
   const expanded=releases.findIndex(r=>r.key===state.expanded);
-  const body=releases.length?`<div class="artist-releases ${state.display==='grid'?'grid s':'artist-release-list'}">${releases.map((r,i)=>artistReleaseMarkup(r,i,state.display,r.key===state.expanded)).join('')}</div>`:empty('No releases in this category.');
+  const decades=new Map();
+  releases.forEach((r,i)=>{
+    const label=Number(r.year)>=1850?`${Math.floor(Number(r.year)/10)*10}s`:'Unknown date';
+    if(!decades.has(label))decades.set(label,[]);
+    decades.get(label).push({release:r,index:i});
+  });
+  const body=releases.length?[...decades].map(([decade,rows])=>`<section class="artist-decade-section"><h3 class="artist-decade-heading">${esc(decade)}</h3><div class="artist-releases ${state.display==='grid'?'grid s':'artist-release-list'}">${rows.map(({release:r,index:i})=>artistReleaseMarkup(r,i,state.display,r.key===state.expanded)).join('')}</div></section>`).join(''):empty('No releases in this category.');
   const detail=state.display==='grid'&&expanded>=0?`<div class="artist-release-expanded" aria-live="polite"><h3><a class="album-title-link" href="${albumHref(artistReleaseGroup(releases[expanded]),state.name)}">${esc(releases[expanded].name)}</a> <span class="muted">${plural(releases[expanded].tracks.length,'available song')}</span></h3><div class="artist-release-buttons"><button class="pill" type="button" data-artist-release-play="${expanded}">▶ Play release</button>${albumReactionControls(artistReleaseGroup(releases[expanded]))}</div>${releases[expanded].tracks.map((t,i)=>row(t,numLabel(t,i,releases[expanded].tracks))).join('')}</div>`:'';
   const allLink=state.full?`<span class="artist-discography-count">${releases.length} indexed releases · <a class="artist-discography-all" href="#artist/${enc(state.name)}">← Artist overview</a></span>`:
     `<span class="artist-discography-count">${releases.length} shown of ${state.releases.length} indexed releases · <a class="artist-discography-all" href="#artist/${enc(state.name)}/discography">Discography page</a></span>`;
@@ -1576,7 +1617,7 @@ function artistPage(el, name) {
   const popularRows=preview.map((t,i)=>`<div class="artist-popular-row">${row(t,i+1)}<span class="artist-popular-count">${popular.hasPlays?plural(Math.max(0,Number(t.plays)||0),'HIVE play'):'Available in HIVE'}</span></div>`).join('');
   const features=featuringArtistPlaylists(name,[...playlists,...userPublicPlaylists,...peerPlaylists,...ownedPlaylistIndex.values()],byId,artistsOf).slice(0,12);
   const discGrid=store.get('artistDiscographyDisplay','grid');
-  artistDiscographyView={name,releases,full,type:'all',display:discGrid==='list'?'list':'grid',sort:'date',expanded:null,visible:[]};
+  artistDiscographyView={name,releases,full,type:'all',display:discGrid==='list'?'list':'grid',sort:'date',reverse:false,expanded:null,visible:[]};
   const heroImage=artistArt(name);
   el.innerHTML=`<a class="back" href="#artists">← All artists</a>
     <section class="artist-hero-banner artist-hero-expanded" aria-label="${esc(name)} artist"><img class="artist-hero-photo" src="${esc(heroImage)}" alt="Expand ${esc(name)} artist portrait" loading="lazy" tabindex="0" role="button" aria-label="Expand ${esc(name)} artist portrait"/><div class="artist-hero-gradient"></div><div class="artist-banner-content"><span class="artist-badge">Across the HIVE</span><h1>${esc(name)}</h1><span class="artist-banner-counts"><span>${plural(ts.length,'available song')} · ${plural(releases.length,'release')}</span>${sourceIcons(artistSources(name))}</span>${full?'':`<div class="artist-hero-details"><div class="tabs" id="atabs" role="group" aria-label="About ${esc(name)}"></div><div class="apanel" id="apanel" aria-live="polite"></div></div>`}</div></section>
@@ -2548,6 +2589,7 @@ function play(id,opts={}) {
   // Keep the earlier stream active only until the new audio begins playing.
   $("#pc").innerHTML = art(albumArt(t), albumName(t) || t.title, "lg");
   $("#pt").textContent = t.title;
+  requestAnimationFrame(updatePlayingTitleScroll);
   $("#pa").textContent = artistLine(t);
   const names=[...new Set(artistsOf(t).flatMap(n=>String(n).split(',').map(x=>x.trim())).filter(Boolean))];$("#pa").href=names.length===1?'#artist/'+enc(names[0]):'#artists';
   $("#pa").dataset.artists=names.join(', ');
@@ -2829,6 +2871,7 @@ $("#list").addEventListener("click", (e) => {
   if(artistLink){e.preventDefault();e.stopPropagation();location.hash='#artist/'+enc(artistLink.dataset.artistLink);return;}
   const dType=e.target.closest('[data-artist-type]');
   if(dType&&artistDiscographyView){artistDiscographyView.type=dType.dataset.artistType;artistDiscographyView.expanded=null;paintArtistDiscography();return;}
+  const reverse=e.target.closest('[data-artist-reverse]');if(reverse&&artistDiscographyView){artistDiscographyView.reverse=!artistDiscographyView.reverse;artistDiscographyView.expanded=null;paintArtistDiscography();return;}
   const display=e.target.closest('[data-artist-display]');
   if(display&&artistDiscographyView){artistDiscographyView.display=display.dataset.artistDisplay;store.set('artistDiscographyDisplay',artistDiscographyView.display);artistDiscographyView.expanded=null;paintArtistDiscography();return;}
   const releasePlay=e.target.closest('[data-artist-release-play]');

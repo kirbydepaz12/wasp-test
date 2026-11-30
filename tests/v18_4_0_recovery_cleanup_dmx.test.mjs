@@ -23,7 +23,7 @@ test('v18.4 restricts duplicate cleanup to explicit mounted roots and refuses la
   await assert.rejects(deleteVerifiedFolderDuplicate({full:one,sha:digest,size:data.length,alternatePaths:[two]},{roots:[]}),/not authorized/);
   await assert.rejects(deleteVerifiedFolderDuplicate({full:one,sha:digest,size:data.length,alternatePaths:[]},{roots:[dir]}),/Last copy/);
   await assert.rejects(deleteVerifiedFolderDuplicate({full:one,sha:sha('wrong'),size:data.length,alternatePaths:[two]},{roots:[dir]}),/changed/);
-  assert.deepEqual(await deleteVerifiedFolderDuplicate({full:one,sha:digest,size:data.length,alternatePaths:[two]},{roots:[dir]}),{ok:true,path:one});
+  assert.deepEqual(await deleteVerifiedFolderDuplicate({full:one,sha:digest,size:data.length,alternatePaths:[two]},{roots:[dir]}),{ok:true,path:one,survivingPath:two,uploadSurvives:false});
   await assert.rejects(readFile(one),{code:'ENOENT'});
   await assert.rejects(deleteVerifiedFolderDuplicate({full:two,sha:digest,size:data.length,alternatePaths:[one]},{roots:[dir]}),/Last copy/);
   assert.equal((await readFile(two)).toString(),data.toString());

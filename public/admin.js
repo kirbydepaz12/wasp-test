@@ -2013,6 +2013,19 @@ $('#telemetrySelectAll').onclick=()=>{
   const check=boxes.some(x=>!x.checked);for(const box of boxes)box.checked=check;
   $('#telemetrySelectAll').textContent=check?'Deselect all peers':'Select all peers';
 };
+$('#telemetryPullInteractions').onclick=async()=>{
+  const btn=$('#telemetryPullInteractions'),status=$('#telemetryInteractionsStatus');
+  const peers=[...$('#telemetryPeerChoices').querySelectorAll('input:checked')].map(x=>x.value);
+  if(!peers.length){status.textContent='Select at least one connected peer.';return;}
+  if(peers.length>5){status.textContent='Select at most five peers per pull.';return;}
+  btn.disabled=true;status.textContent='Pulling public, aggregate hearts and stars; no user identities are copied…';
+  try{
+    const response=await post('/api/admin/telemetry/interactions/pull',{peers});
+    const data=await response.json();if(!response.ok)throw Error(data.error||'Interaction pull failed');
+    status.textContent=(data.results||[]).map(r=>r.error?`${r.origin}: ${r.error}`:`${r.origin}: ${r.saved} aggregate entries saved`).join(' · ')+'. Run again later to refresh these snapshots.';
+  }catch(e){status.textContent='Pull failed: '+e.message;}
+  finally{btn.disabled=false;}
+};
 $('#telemetryPullSelected').onclick=async()=>{
  if(telemetryPullBusy)return;
  const peers=[...$('#telemetryPeerChoices').querySelectorAll('input:checked')].map(x=>x.value);
@@ -2481,6 +2494,74 @@ $('#duplicateList').onclick=async e=>{
   const data=await r.json().catch(()=>({}));flashMsg('#duplicateMsg',r.ok?'Eligible duplicate deleted.':(data.error||'Deletion refused'),!r.ok);
   if(r.ok){await loadDuplicates();refresh();}
 };
+// v18.4.0f: filename search does not treat numbered file names as proof
+// of duplicate content. Every delete re-enters the existing verified backend.
+let fileNameRows=[],fileNameNext=null,fileNameBusy=false;
+function duplicateView(which){
+  const files=which==='filename';
+  $('#duplicateExactPanel').hidden=files;
+  $('#duplicateFilenamePanel').hidden=!files;
+  $('#duplicateExactTab').classList.toggle('active',!files);
+  $('#duplicateFilenameTab').classList.toggle('active',files);
+  $('#duplicateExactTab').setAttribute('aria-selected',String(!files));
+  $('#duplicateFilenameTab').setAttribute('aria-selected',String(files));
+  if(files&&$('#duplicateFilenameQuery').value.trim().length>=2&&!fileNameRows.length)void loadFileNameDuplicates();
+}
+$('#duplicateExactTab').onclick=()=>duplicateView('exact');
+$('#duplicateFilenameTab').onclick=()=>duplicateView('filename');
+async function loadFileNameDuplicates(more=false){
+  if(fileNameBusy)return;
+  const q=$('#duplicateFilenameQuery').value.trim(),result=$('#duplicateFilenameResults');
+  if(q.length<2){$('#duplicateFilenameMsg').textContent='Enter at least two filename characters.';return;}
+  fileNameBusy=true;$('#duplicateFilenameSearch').disabled=true;
+  $('#duplicateFilenameMore').disabled=true;
+  try{
+    const r=await fetch('/api/admin/duplicates/filenames?q='+encodeURIComponent(q)+(more&&fileNameNext!=null?'&offset='+fileNameNext:''),{cache:'no-store'});
+    const j=await r.json();if(!r.ok)throw Error(j.error||'Filename lookup failed');
+    if(!more)fileNameRows=[];
+    fileNameRows.push(...(j.items||[]));fileNameNext=j.next_offset;
+    result.innerHTML=fileNameRows.length?`<table><thead><tr><th>Stored file name</th><th>Exact SHA-256 copies</th><th>Size</th><th>Action</th></tr></thead><tbody>${fileNameRows.map(i=>`<tr class="${Number(i.copies)<=1?'filename-unique':'filename-copy'}" data-filename-id="${esc(i.id)}"><td><b>${esc(i.filename)}</b><small class="muted filename-path">${esc(i.source_path)}</small><small class="muted">${esc(i.title||'')} · ${esc(i.artist||'')}</small></td><td>${Number(i.copies)||0}${Number(i.copies)<=1?' · no duplicate':''}</td><td>${(Number(i.size)||0).toLocaleString()} bytes</td><td><button type="button" class="btn danger" data-filename-delete="${esc(i.id)}" ${i.can_delete?'':'disabled'} title="${esc(i.reason||'Delete verified extra copy')}">Delete</button>${i.reason?`<small class="muted filename-reason">${esc(i.reason)}</small>`:''}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">No scanned filenames match this search.</p>';
+    const eligible=fileNameRows.filter(x=>x.can_delete).length;
+    $('#duplicateFilenameSummary').textContent=`${fileNameRows.length} matching files (${eligible} currently eligible for deletion, ${fileNameRows.filter(x=>x.copies<=1).length} without exact duplicates). Only results shown here are considered.`;
+    $('#duplicateFilenameBulk').disabled=eligible===0;
+    $('#duplicateFilenameMore').hidden=fileNameNext==null;
+    $('#duplicateFilenameMsg').textContent='Deleting a copy is permanent. A SHA-256-identical survivor is required and checked again by the server.';
+  }catch(error){$('#duplicateFilenameMsg').textContent=error.message;}
+  finally{fileNameBusy=false;$('#duplicateFilenameSearch').disabled=false;$('#duplicateFilenameMore').disabled=false;}
+}
+$('#duplicateFilenameSearch').onclick=()=>loadFileNameDuplicates(false);
+$('#duplicateFilenameQuery').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();loadFileNameDuplicates(false);}});
+$('#duplicateFilenameMore').onclick=()=>loadFileNameDuplicates(true);
+async function deleteFilenameMatches(ids){
+  if(fileNameBusy||!ids.length)return;
+  if(!confirm(`Permanently delete up to ${ids.length} selected verified duplicate file(s)? Files without surviving exact copies, referenced tracks and read-only folders remain protected. This cannot be undone.`))return;
+  const typed=prompt('To delete these files, type: confirm');
+  if(typed!=='confirm')return;
+  fileNameBusy=true;$('#duplicateFilenameBulk').disabled=true;$('#duplicateFilenameSearch').disabled=true;
+  const msg=$('#duplicateFilenameMsg');let removed=0,failed=[];
+  try{
+    for(let i=0;i<ids.length;i++){
+      msg.textContent=`Checking and deleting ${i+1} / ${ids.length}… ${removed} deleted.`;
+      try{
+        const r=await fetch('/api/admin/duplicates/'+encodeURIComponent(ids[i]),{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({confirm:'delete duplicate'})});
+        const j=await r.json().catch(()=>({}));
+        if(!r.ok)throw Error(j.error||'Deletion refused');removed++;
+      }catch(error){failed.push(ids[i]+': '+error.message);}
+    }
+    await loadDuplicates();
+    // Clear the lock before refreshing; refresh itself reacquires it.
+  }finally{fileNameBusy=false;$('#duplicateFilenameSearch').disabled=false;}
+  await loadFileNameDuplicates(false);
+  msg.textContent=`${removed} duplicate file(s) deleted${failed.length?'; '+failed.length+' refused ('+failed.slice(0,3).join('; ')+')':''}. Advice: refresh the affected Music Folders, then run a fresh SHA-256 scan before another cleanup. Playback uses the remaining indexed copies; any broken playlist reference should be repaired under Collection → Location.`;
+  refresh();
+}
+$('#duplicateFilenameResults').onclick=e=>{
+  const b=e.target.closest('[data-filename-delete]');if(!b)return;
+  const eligible=fileNameRows.find(x=>x.id===b.dataset.filenameDelete&&x.can_delete);
+  if(eligible)deleteFilenameMatches([eligible.id]);
+};
+$('#duplicateFilenameBulk').onclick=()=>deleteFilenameMatches(fileNameRows.filter(x=>x.can_delete).map(x=>x.id));
+
 setInterval(()=>{if(location.hash.startsWith('#duplicates'))loadDuplicates();},12000);
 setInterval(()=>{if(location.hash.startsWith('#collection/music-folders'))void loadDockerMusicFolders();},2500);
 

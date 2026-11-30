@@ -29,9 +29,18 @@ export function artistDiscographyTracks(name, originalCatalogue, artistsOf) {
 
 // Both the artist overview and dedicated discography route display every
 // indexed release. Filters never impose a second eight-release ceiling.
-export function visibleArtistDiscography(releases, type='all', sort='date') {
+export function visibleArtistDiscography(releases, type='all', sort='date', reverse=false) {
   const selected=(releases||[]).filter(r=>type==='all'||(type==='singles'?r.kind==='single':r.kind!=='single'));
-  return sort==='name'?[...selected].sort((a,b)=>a.name.localeCompare(b.name)):selected;
+  // Always group chronologically by decade, including while sorting the names
+  // *within* decades. Reversing flips both decade and intra-decade order.
+  return [...selected].sort((a,b)=>{
+    const decadeOf=r=>Number(r.year)>=1850?Math.floor(Number(r.year)/10):-1;
+    const d=decadeOf(b)-decadeOf(a);
+    if(d)return reverse?-d:d;
+    const by=sort==='name'?a.name.localeCompare(b.name):
+      (Number(b.year)||0)-(Number(a.year)||0)||(Number(b.created)||0)-(Number(a.created)||0)||a.name.localeCompare(b.name);
+    return reverse?-by:by;
+  });
 }
 
 // Multiple peers may supply the same file under the same release. Collapse
