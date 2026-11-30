@@ -1062,6 +1062,7 @@ body.sidebar-collapsed .nav-notice-dot.notice-compact{display:block;position:abs
 .artist-popular-row .row{flex:1;min-width:0;background:transparent}
 .artist-popular-count{width:115px;text-align:right;color:var(--muted);font-size:12px;flex:none}
 .artist-popular-more{margin-top:12px}
+.artist-discography-count{color:var(--muted);font-size:12px}
 .artist-discography-all{color:var(--muted);text-decoration:none;font-size:13px;font-weight:650}
 .artist-discography-all:hover{color:var(--accent)}
 .artist-discography-controls{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;margin-bottom:14px}

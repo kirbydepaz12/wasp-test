@@ -2,7 +2,7 @@ import {mountHomeRSS} from './rss-home.mjs?v=18.3.0f';
 import { radioIds } from "/radio.js";
 import { albumReactionKey } from "/album-reactions.mjs";
 import { buildArtistIndex } from "/artist-index.mjs";
-import { buildArtistDiscography, expandArtistAlbumTracks, artistPopularTracks, featuringArtistPlaylists } from "/artist-discography.mjs";
+import { buildArtistDiscography, artistDiscographyTracks, visibleArtistDiscography, artistPopularTracks, featuringArtistPlaylists } from "/artist-discography.mjs?v=18.4.0e";
 import { QUEUE_KEY, makeQueueSnapshot, parseQueueSnapshot, recoverQueueSnapshot } from "/queue-session.mjs";
 import { createRadioSelection, duplicateCandidates, artistSearchTokens, trackYear, trackGenres, normal } from "/radio-builder.js";
 import { renderSidebarBBCode, legacySidebarToBBCode } from "/sidebar-bbcode.js";
@@ -403,7 +403,7 @@ function localSourceRank(t) {
   if (primaryPeerOrigin && t.origin === primaryPeerOrigin) return 3;
   return t.origin ? 1 : 2;
 }
-let routeCatalogue=new Map(),routeRecordingIndex=new Map();
+let routeCatalogue=new Map(),routeRecordingIndex=new Map(),artistDiscographyCatalogue=[];
 const routeIdentity=t=>`${t.origin||''}|${t.remote_id||(t.origin&&String(t.id).startsWith(t.origin+'|')?String(t.id).slice(t.origin.length+1):t.id)}`;
 const routeNorm=s=>String(s||'').normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ');
 function routeRecordingKey(t){
@@ -419,6 +419,7 @@ function samePlayableRecording(a,b){
   return ad>0&&bd>0&&Math.abs(ad-bd)<=2;
 }
 function dedupeCatalogue(items) {
+  artistDiscographyCatalogue=items; // Unmerged edition metadata for complete discography.
   routeCatalogue=new Map();routeRecordingIndex=new Map();
   const groups = new Map(), members=new Map(), output=[];
   for (const t of items) {
@@ -1502,8 +1503,16 @@ function albumPage(el, artist, album) {
   // Resolve using the same grouping as the album grid, so opening a
   // soundtrack includes its other performers, not just the tile's artist.
   const wanted=albumIdentity(album);
-  const group=buildAlbums(tracks).find(x=>albumIdentity(x.name)===wanted &&
+  let group=buildAlbums(tracks).find(x=>albumIdentity(x.name)===wanted &&
     (normalizeRecording(x.artist)===normalizeRecording(artist)||x.tracks.some(t=>artistsOf(t).some(name=>normalizeRecording(name)===normalizeRecording(artist)))));
+  // The main album grid uses the deduplicated player catalogue. A release
+  // might only exist on an alternate copy, so resolve the fuller edition here.
+  const completeRelease=typeof artistDiscographyCatalogue!=='undefined'&&artistDiscographyCatalogue.length
+    ? buildArtistDiscography(artistDiscographyTracks(artist,artistDiscographyCatalogue,artistsOf))
+      .find(r=>albumIdentity(r.name)===wanted)
+    : null;
+  if(completeRelease&&(!group||completeRelease.tracks.length>group.tracks.length))
+    group={name:completeRelease.name,artist,tracks:completeRelease.tracks};
   const l=(group?.tracks||[]).slice().sort(byTrack);
   if(!l.length){el.innerHTML=`<a class="back" href="#recent/albums">← Albums</a>`+empty('Album not found.');noView();return;}
   view={ids:l.map(t=>t.id),label:group.name,pl:null};
@@ -1527,9 +1536,7 @@ function artistReleaseMarkup(release, index, display, expanded) {
 function paintArtistDiscography() {
   const state=artistDiscographyView,el=$('#artistDiscography');
   if(!state||!el)return;
-  let releases=state.releases.filter(r=>state.type==='all'||(state.type==='singles'?r.kind==='single':r.kind!=='single'));
-  if(state.sort==='name')releases=releases.slice().sort((a,b)=>a.name.localeCompare(b.name));
-  if(!state.full)releases=releases.slice(0,8);
+  const releases=visibleArtistDiscography(state.releases,state.type,state.sort);
   const controls=`<div class="artist-discography-controls" role="group" aria-label="Discography filters">
     <div class="artist-discography-tabs">${[['all','All'],['albums','Albums'],['singles','Singles & EPs']].map(([k,label])=>`<button type="button" class="pill${state.type===k?' on':''}" data-artist-type="${k}" aria-pressed="${state.type===k}">${label}</button>`).join('')}</div>
     <div class="artist-discography-options"><label>Sort by<select aria-label="Sort discography" data-artist-sort><option value="date"${state.sort==='date'?' selected':''}>Release date</option><option value="name"${state.sort==='name'?' selected':''}>Name</option></select></label>
@@ -1537,8 +1544,8 @@ function paintArtistDiscography() {
   const expanded=releases.findIndex(r=>r.key===state.expanded);
   const body=releases.length?`<div class="artist-releases ${state.display==='grid'?'grid s':'artist-release-list'}">${releases.map((r,i)=>artistReleaseMarkup(r,i,state.display,r.key===state.expanded)).join('')}</div>`:empty('No releases in this category.');
   const detail=state.display==='grid'&&expanded>=0?`<div class="artist-release-expanded" aria-live="polite"><h3><a class="album-title-link" href="${albumHref(artistReleaseGroup(releases[expanded]),state.name)}">${esc(releases[expanded].name)}</a> <span class="muted">${plural(releases[expanded].tracks.length,'available song')}</span></h3><div class="artist-release-buttons"><button class="pill" type="button" data-artist-release-play="${expanded}">▶ Play release</button>${albumReactionControls(artistReleaseGroup(releases[expanded]))}</div>${releases[expanded].tracks.map((t,i)=>row(t,numLabel(t,i,releases[expanded].tracks))).join('')}</div>`:'';
-  const allLink=state.full?`<a class="artist-discography-all" href="#artist/${enc(state.name)}">← Artist overview</a>`:
-    `<a class="artist-discography-all" href="#artist/${enc(state.name)}/discography">Show all releases</a>`;
+  const allLink=state.full?`<span class="artist-discography-count">${releases.length} indexed releases · <a class="artist-discography-all" href="#artist/${enc(state.name)}">← Artist overview</a></span>`:
+    `<span class="artist-discography-count">${releases.length} shown of ${state.releases.length} indexed releases · <a class="artist-discography-all" href="#artist/${enc(state.name)}/discography">Discography page</a></span>`;
   el.innerHTML=`<div class="artist-section-head"><h2>Discography</h2>${allLink}</div>${controls}${body}${detail}`;
   state.visible=releases;
 }
@@ -1561,7 +1568,8 @@ function artistPage(el, name) {
   // Aggregated HIVE plays on catalogue tracks are already deduplicated during load().
   // When there is no play telemetry, display available songs without claiming
   // unsupported Spotify popularity or fetching another API.
-  const popular=artistPopularTracks(ts,10),releases=buildArtistDiscography(expandArtistAlbumTracks(ts,tracks));
+  const popular=artistPopularTracks(ts,10),releases=buildArtistDiscography(
+    artistDiscographyTracks(name,artistDiscographyCatalogue.length?artistDiscographyCatalogue:tracks,artistsOf));
   const allIds=popular.tracks.map(t=>t.id).concat(ts.map(t=>t.id).filter(id=>!popular.tracks.some(t=>t.id===id)));
   view={ids:allIds,label:name,pl:null};
   const preview=popular.tracks.slice(0,5);

@@ -16,6 +16,36 @@ export function expandArtistAlbumTracks(artistTracks,allTracks){
   }
   return [...own.values()];
 }
+// Preserve edition-specific album and single tags across duplicate local/peer
+// recordings. The player can deduplicate audio routes, but the discography
+// must use the original catalogue entries, or an entire release disappears.
+export function artistDiscographyTracks(name, originalCatalogue, artistsOf) {
+  const wanted=norm(name);
+  if(!wanted)return [];
+  const all=(originalCatalogue||[]).filter(t=>t?.id);
+  const credited=all.filter(t=>artistsOf(t).some(a=>norm(a)===wanted));
+  return expandArtistAlbumTracks(credited,all);
+}
+
+// Both the artist overview and dedicated discography route display every
+// indexed release. Filters never impose a second eight-release ceiling.
+export function visibleArtistDiscography(releases, type='all', sort='date') {
+  const selected=(releases||[]).filter(r=>type==='all'||(type==='singles'?r.kind==='single':r.kind!=='single'));
+  return sort==='name'?[...selected].sort((a,b)=>a.name.localeCompare(b.name)):selected;
+}
+
+// Multiple peers may supply the same file under the same release. Collapse
+// repeated recordings *within that release only*, retaining distinct album
+// and single appearances of the same song.
+function sameReleaseRecording(a,b) {
+  if(!norm(a?.title)||norm(a.title)!==norm(b?.title))return false;
+  const aArtist=norm((a.artists||[])[0]||a.artist),bArtist=norm((b.artists||[])[0]||b.artist);
+  if(!aArtist||aArtist!==bArtist)return false;
+  const da=Number(a.duration),db=Number(b.duration);
+  return da>0&&db>0&&Math.abs(da-db)<=2;
+}
+function sourcePreference(t) {return t?.peer_offline?0:t?.origin?1:2;}
+
 export function buildArtistDiscography(tracks) {
   const releases=new Map();
   for(const t of tracks){
@@ -24,7 +54,9 @@ export function buildArtistDiscography(tracks) {
     const key=norm(name)||String(t.id);
     let item=releases.get(key);
     if(!item){item={key,name,tracks:[],year:0,created:0,type:'',coverTrack:t};releases.set(key,item);}
-    if(!item.tracks.some(x=>x.id===t.id))item.tracks.push(t);
+    const duplicate=item.tracks.findIndex(x=>x.id===t.id||sameReleaseRecording(x,t));
+    if(duplicate<0)item.tracks.push(t);
+    else if(sourcePreference(t)>sourcePreference(item.tracks[duplicate]))item.tracks[duplicate]=t;
     item.year=Math.max(item.year,yearOf(t));
     item.created=Math.max(item.created,Number(t.created_at)||0);
     item.type ||= releasesType(t);
