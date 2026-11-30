@@ -2402,6 +2402,18 @@ async function loadDuplicates(){
     $('#duplicateList').innerHTML=result.groups?.length?result.groups.map(g=>`<section class="card" style="background:transparent"><b>${g.qty} identical files</b><p class="muted">SHA-256: <code>${esc(g.sha)}</code></p><table><thead><tr><th>Song</th><th>Source</th><th>Size</th><th>Action</th></tr></thead><tbody>${(g.items||[]).map(item=>`<tr><td>${esc(item.title||item.id)}<br><span class="muted">${esc(item.source_path||item.artist||'')}</span></td><td>${esc(item.source)}</td><td>${(Number(item.size)||0).toLocaleString()} bytes</td><td><button class="btn danger" data-duplicate-delete="${esc(item.id)}" ${item.can_delete?'':'disabled'} title="${esc(item.reason||'Delete this duplicate after confirming a surviving copy')}">Delete duplicate</button></td></tr>`).join('')}</tbody></table></section>`).join(''):'<p class="muted">No exact duplicates indexed yet. Schedule a scan or scan now.</p>';
   }catch(e){flashMsg('#duplicateMsg',e.message,true);}finally{duplicateRefreshBusy=false;}
 }
+$('#hashScanClear').onclick=async()=>{
+  if(!confirm('Clear all saved SHA-256 duplicate-scan fingerprints and progress? This only resets scan metadata. Music files, folder listings, playlists, and telemetry remain untouched. You must scan again to rebuild duplicate groups.'))return;
+  const clear=$('#hashScanClear'),scan=$('#hashScanNow');
+  clear.disabled=true;scan.disabled=true;
+  try{
+    const r=await post('/api/admin/hash-scan/clear',{});
+    const data=await r.json().catch(()=>({}));
+    flashMsg('#hashScanMsg',r.ok?`Previous scan cleared (${Number(data.removed)||0} fingerprint records). You can now start a fresh scan.`:(data.error||'Could not clear scan.'),!r.ok);
+    if(r.ok)await loadDuplicates();
+  }catch(e){flashMsg('#hashScanMsg',e.message,true);}
+  finally{clear.disabled=false;scan.disabled=false;}
+};
 $('#hashScanNow').onclick=async()=>{
   const r=await post('/api/admin/hash-scan',{}),data=await r.json().catch(()=>({}));
   flashMsg('#hashScanMsg',r.ok?'Folder scan queued; progress updates here.':(data.error||'Failed to queue scan'),!r.ok);

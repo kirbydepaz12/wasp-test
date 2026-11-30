@@ -94,7 +94,10 @@
       <div class="card">
         <h2>SHA-256 folder scan</h2>
         <p class="muted">Hashes existing /music files read-only and compares them with web uploads. Exact file bytes only; no audio rewriting or renaming. Scheduled scans are configured under Network → Crons.</p>
-        <button class="btn" id="hashScanNow" type="button">Scan music folder now</button>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <button class="btn" id="hashScanNow" type="button">Scan music folder now</button>
+          <button class="btn secondary" id="hashScanClear" type="button" title="Clear saved SHA-256 scan results only; MP3 files will not be deleted">Clear previous scan</button>
+        </div>
         <p class="msg" id="hashScanMsg" role="status"></p>
         <progress id="hashScanProgress" max="100" value="0" style="width:100%"></progress>
         <p class="muted" id="hashScanState">Not scanned yet</p>
@@ -755,6 +758,6 @@
     <div class="form" style="justify-content:flex-end"><button class="btn ghost" type="button" id="cCancel">Cancel</button><button class="btn danger solid" id="cGo" type="submit" disabled>Delete everything</button></div>
   </form>
 </dialog>
-<script type="module" src="/admin.js?v=18.4.0"></script>
+<script type="module" src="/admin.js?v=18.4.0a"></script>
 </body>
 </html>

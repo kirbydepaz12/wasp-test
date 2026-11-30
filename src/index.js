@@ -20,8 +20,8 @@ import {dmxAdminApi,pushPendingDmx} from "./dmx-push.js";
 // Storage: R2 (mp3 files + artwork, binding MUSIC) and D1 (library, playlists, reactions, admin hash, sessions, binding DB).
 
 // Salted PBKDF2 hash of the first-time admin password. Change it from the admin page after first login.
-const BUILD_VERSION = "18.4.0";
-const BUILD_LABEL = "Safe duplicates, scan progress, HIVE recovery & DMX push";
+const BUILD_VERSION = "18.4.0a";
+const BUILD_LABEL = "Duplicate scan reset hotfix";
 const DEFAULT_SALT = "9756e918a7545f9eec461ee48491018a";
 const DEFAULT_HASH = "539db4ea2054366abc97375b551b16c115622e1a89b8f9cf75cea28345c6ba26";
 
@@ -2613,6 +2613,19 @@ async function api(req, env, url, ctx) {
     if(b.ids.length)await DB.batch(b.ids.map(id=>DB.prepare("DELETE FROM file_fingerprints WHERE track_id=?").bind(id)));
     return json({ok:true,removed:b.ids.length});
   }
+  // Scanner-secret-only reset: no file, music, playlist, telemetry, or
+  // catalog entries are removed. The gateway refuses to call this while hashing.
+  if(path==="/api/internal/fingerprint-clear" && m==="POST"){
+    if(!env.SCANNER_SECRET || req.headers.get("x-scanner-secret")!==env.SCANNER_SECRET)return json({error:"Forbidden"},403);
+    const removed=Number((await DB.prepare("SELECT COUNT(*) AS n FROM file_fingerprints").first())?.n||0);
+    await DB.batch([
+      DB.prepare("DELETE FROM file_fingerprints"),
+      DB.prepare("INSERT INTO settings(key,value) VALUES('hash_scan_request','') ON CONFLICT(key) DO UPDATE SET value=excluded.value"),
+      DB.prepare("INSERT INTO settings(key,value) VALUES('fingerprint_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(JSON.stringify({state:'cleared',total:0,scanned:0,changed:0,updated_at:Date.now()})),
+    ]);
+    return json({ok:true,removed});
+  }
   if(path==="/api/internal/hash-request" && m==="GET"){
     if(!env.SCANNER_SECRET || req.headers.get("x-scanner-secret")!==env.SCANNER_SECRET)return json({error:"Forbidden"},403);
     const id=(await DB.prepare("SELECT value FROM settings WHERE key='hash_scan_request'").first())?.value||"";
@@ -4290,6 +4303,15 @@ async function api(req, env, url, ctx) {
       await DB.prepare("UPDATE playlists SET cover_v = 0 WHERE id = ?").bind(x[1]).run();
       return json({ ok: true });
     }
+  }
+  if(path==="/api/admin/hash-scan/clear" && m==="POST") {
+    if(env.WASP_RUNTIME!=='docker'||!env.SCANNER_SECRET)return json({error:'SHA-256 scan reset is available only on Docker installations.'},400);
+    try{
+      const r=await fetch('http://127.0.0.1:8788/_internal/hash-scan-clear',{
+        method:'POST',headers:{'x-scanner-secret':env.SCANNER_SECRET},signal:AbortSignal.timeout(35000)});
+      const data=await r.json().catch(()=>({}));
+      return json(data,r.status);
+    }catch(e){return json({error:'Docker scanner could not be reached: '+String(e.message||e).slice(0,160)},503);}
   }
   if(path==="/api/admin/hash-scan" && m==="POST") {
     if(!env.SCANNER_SECRET)return json({error:"The SHA-256 folder scanner is available on Docker installations only."},400);

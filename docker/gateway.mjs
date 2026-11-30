@@ -101,13 +101,13 @@ async function scan(){
 }
 const fingerprintsEndpoint=worker+'/api/internal/fingerprint-index';
 const scannerHeaders={'content-type':'application/json','x-scanner-secret':secret};
-let hashInProgress=false,lastRequestedHash='';
+let hashInProgress=false,hashClearing=false,lastRequestedHash='';
 async function fingerprintBatch(items,status){
   const r=await fetch(fingerprintsEndpoint,{method:'POST',headers:scannerHeaders,body:JSON.stringify({items,status}),signal:AbortSignal.timeout(30000)});
   if(!r.ok)throw Error('Fingerprint write failed: '+r.status+' '+await r.text());
 }
 async function hashScan(){
-  if(hashInProgress)return;
+  if(hashInProgress||hashClearing)return;
   hashInProgress=true;
   let scanned=0,changed=0,total=0;
   try {
@@ -130,8 +130,8 @@ async function hashScan(){
     // Stale paths (including files removed before this gateway was restarted)
     // must not be used as evidence for deleting a managed upload.
     const missing=[...saved.keys()].filter(id=>!catalogue.has(id));
-    for(let i=0;i<missing.length;i+=80){
-      const r=await fetch(worker+'/api/internal/fingerprint-prune',{method:'POST',headers:scannerHeaders,body:JSON.stringify({ids:missing.slice(i,i+80)}),signal:AbortSignal.timeout(30000)});
+    for(let i=0;i<missing.length;i+=8){
+      const r=await fetch(worker+'/api/internal/fingerprint-prune',{method:'POST',headers:scannerHeaders,body:JSON.stringify({ids:missing.slice(i,i+8)}),signal:AbortSignal.timeout(30000)});
       if(!r.ok)throw Error('Unable to clear stale file fingerprints: '+r.status);
     }
     await fingerprintBatch([],{state:'running',total,scanned,changed});
@@ -162,10 +162,11 @@ async function hashScan(){
 }
 async function pollHashRequest(){
   try {
+    if(hashClearing)return;
     const r=await fetch(worker+'/api/internal/hash-request',{headers:{'x-scanner-secret':secret},signal:AbortSignal.timeout(7000)});
     if(!r.ok)return;
     const request=(await r.json()).request;
-    if(request && request!==lastRequestedHash && !hashInProgress){lastRequestedHash=request;void hashScan();}
+    if(request && request!==lastRequestedHash && !hashInProgress && !hashClearing){lastRequestedHash=request;void hashScan();}
   }catch{}
 }
 // The Worker cannot read /music (a read-only host mount). If its online
@@ -221,6 +222,25 @@ const server=http.createServer(async(req,res)=>{
    if(!entry||!/\.mp3$/i.test(entry.path)||entry.size>64*1024*1024){res.writeHead(404);res.end();return;}
    try{const hash=await payloadHash(entry.path,entry.size);res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify({hash}));}
    catch{res.writeHead(500);res.end();}return;
+ }
+ // Reset only SHA-256 scan metadata. This endpoint is called by an authenticated
+ // administrator through the Worker, never directly by an untrusted client.
+ // Block hash scans for the entire reset so a late batch cannot refill old data.
+ if(u.pathname==='/_internal/hash-scan-clear'&&req.method==='POST'){
+   const respond=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));};
+   if(!secret||req.headers['x-scanner-secret']!==secret){respond(403,{error:'Forbidden'});return;}
+   if(hashInProgress||hashClearing){respond(409,{error:'SHA-256 scan is running. Wait for it to finish before clearing its results.'});return;}
+   hashClearing=true;
+   try{
+     const r=await fetch(worker+'/api/internal/fingerprint-clear',{
+       method:'POST',headers:scannerHeaders,signal:AbortSignal.timeout(30000)});
+     const data=await r.json().catch(()=>({}));
+     if(!r.ok){respond(r.status===409?409:502,{error:data.error||'Could not clear stored scan metadata.'});return;}
+     lastRequestedHash='';
+     respond(200,{ok:true,removed:Number(data.removed)||0});
+   }catch(e){respond(503,{error:'Failed to clear SHA-256 scan: '+String(e.message||e).slice(0,150)});}
+   finally{hashClearing=false;}
+   return;
  }
  if(u.pathname==='/_internal/hash-scan'&&req.method==='POST'){
    if(!secret||req.headers['x-scanner-secret']!==secret){res.writeHead(403);res.end();return;}
