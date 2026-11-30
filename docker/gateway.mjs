@@ -12,6 +12,7 @@ import {createOfflineMetadata} from './offline-metadata.mjs';
 import {validMusicRoot,verifyMusicRoot,readMusicRoots,saveMusicRoots,combinedMusicRoots,optionalDmxDownloadsRoot,scanBaseline} from './music-folders.mjs';
 import {deleteVerifiedFolderDuplicate,allowedDuplicateRoots} from './duplicate-cleanup.mjs';
 import {isIP} from 'node:net';
+import {inspectIndexedFile,verifySurvivingBytes} from './track-source-inspection.mjs';
 
 const baseRoots=(process.env.MUSIC_SCAN_PATHS||'/music').split(',').map(x=>x.trim()).filter(Boolean);
 const dmxDownloadMount=await optionalDmxDownloadsRoot();
@@ -102,7 +103,7 @@ async function scan(onlyRoot=''){
   }
   // Never commit the cache until all changed tracks were acknowledged; a failed
   // database write must be retried on the next directory poll.
-  const changed=[...found.values()].filter(t=>force||t.tagVersion!==1&&!unchanged(catalogue.get(t.id)||persisted.tracks.get(t.id),{mtimeMs:t.mtime,size:t.size})||(catalogue.get(t.id)||persisted.tracks.get(t.id))?.tagVersion!==2);
+  const changed=[...found.values()].filter(t=>force||(onlyRoot&&t.path.startsWith(onlyRoot+'/'))||t.tagVersion!==1&&!unchanged(catalogue.get(t.id)||persisted.tracks.get(t.id),{mtimeMs:t.mtime,size:t.size})||(catalogue.get(t.id)||persisted.tracks.get(t.id))?.tagVersion!==2);
   for(let i=0;i<changed.length;i+=250){
    const response=await fetch(worker+'/api/internal/folder-index',{method:'POST',headers:{'content-type':'application/json','x-scanner-secret':secret},body:JSON.stringify({tracks:changed.slice(i,i+250)})});
    if(!response.ok)throw Error('Index update failed: '+response.status+' '+await response.text());
@@ -292,6 +293,40 @@ const server=http.createServer(async(req,res)=>{
     await saveFileIndex(cacheFile,persisted.tracks,persisted.token);}
    respond(200,{ok:true});
   }catch(e){respond(409,{error:String(e.message||e).slice(0,220)});}return;
+ }
+
+ // A bounded, scanner-secret-only lookup for administrator location checks and
+ // local-first playlist matching. The ID must already be in the live scanner
+ // catalogue; arbitrary paths supplied by clients are never opened.
+ if(u.pathname==='/_internal/track-availability'&&req.method==='POST'){
+   const send=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));};
+   if(!secret||req.headers['x-scanner-secret']!==secret){send(403,{error:'Forbidden'});return;}
+   try{
+     let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>16000)throw Error('Payload too large');}
+     const body=JSON.parse(raw),ids=body?.ids;
+     if(!Array.isArray(ids)||ids.length>100||ids.some(id=>typeof id!=='string'||!/^folder-[a-f0-9]{40}$/.test(id)))throw Error('Invalid track IDs');
+     const items={};
+     for(const id of ids){
+       const t=catalogue.get(id);
+       items[id]=await inspectIndexedFile(t);
+     }
+     send(200,{items});
+   }catch(e){send(400,{error:String(e.message||e).slice(0,180)});}
+   return;
+ }
+ // Verify the CURRENT bytes of the surviving folder file before rewriting
+ // playlist references. No arbitrary input paths, deletion or file writes.
+ if(u.pathname==='/_internal/duplicate-survivor-verify'&&req.method==='POST'){
+   const send=(status,data)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));};
+   if(!secret||req.headers['x-scanner-secret']!==secret){send(403,{error:'Forbidden'});return;}
+   try{
+     let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>1024)throw Error('Payload too large');}
+     const body=JSON.parse(raw),id=body?.id,sha=body?.sha,t=catalogue.get(id);
+     if(typeof id!=='string'||!/^folder-[a-f0-9]{40}$/.test(id)||typeof sha!=='string'||!/^[a-f0-9]{64}$/.test(sha)||!t)throw Error('Surviving file is not indexed');
+     if(!(await verifySurvivingBytes(t,sha)))throw Error('Surviving file bytes do not match the saved SHA-256 or the file is unavailable');
+     send(200,{verified:true,id});
+   }catch(e){send(409,{error:String(e.message||e).slice(0,180)});}
+   return;
  }
  if(u.pathname==='/_internal/music-folders/refresh'){
    if(!secret||req.headers['x-scanner-secret']!==secret){res.writeHead(403);res.end();return;}

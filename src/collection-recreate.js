@@ -22,5 +22,10 @@ export function autoRecreateMatch(item,local,remote){
  const candidates=recreateCandidates(item,local,remote);
  // Different editions and similarly titled songs: require unique exact artist and compatible duration.
  const valid=candidates.filter(c=>c.exact_artist&&c.duration_ok);
- return {match:valid.length===1?valid[0]:null,candidates,ambiguous:valid.length>1};
+ // A local and a peer entry for the same recording are not ambiguous sources:
+ // prefer the playable local file. Multiple valid local editions still require
+ // manual review rather than silently picking a different peer edition.
+ const localHits=valid.filter(c=>c.source==='local');
+ const chosen=localHits.length?localHits:valid;
+ return {match:chosen.length===1?chosen[0]:null,candidates,ambiguous:chosen.length>1};
 }

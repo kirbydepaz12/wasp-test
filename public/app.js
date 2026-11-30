@@ -870,7 +870,7 @@ function renderPage() {
     $("#list").innerHTML='<h1>My playlists</h1>'+
       (section==='private'?`<form id="spotifyImportForm" class="spotify-import-form" autocomplete="off">
         <h3>Recreate a Spotify playlist</h3>
-        <p class="muted">Paste a public Spotify playlist link. WASP creates your private copy from songs held locally or on your connected peers. Missing songs are requested individually across the HIVE.</p>
+        <p class="muted">Paste a public Spotify playlist link. WASP prioritizes playable songs stored locally, then checks your connected peers for songs unavailable locally. Missing songs are requested individually across the HIVE.</p>
         <label for="spotifyImportUrl">Spotify playlist URL</label>
         <div class="spotify-import-controls"><input id="spotifyImportUrl" type="url" placeholder="https://open.spotify.com/playlist/..." required maxlength="300"><button class="btn" type="submit">Import to My Playlists</button></div>
         <p id="spotifyImportMsg" class="muted" role="status" aria-live="polite"></p>
@@ -890,11 +890,15 @@ function renderPage() {
     (async()=>{
       const place=$("#myLists");
       try {
-        const me=await (await fetch("/api/me")).json();
-        if(!me.authenticated){place.textContent="Sign in to view your playlists.";return;}
-        const r=await fetch("/api/user/playlists");if(!r.ok){place.textContent="Unable to load playlists.";return;}
-        const pls=(await r.json()).filter(p=>!!p.is_public===(section==="public"));
-        let imports=[];try{const ir=await fetch('/api/user/spotify-imports');if(ir.ok)imports=arr(await ir.json());}catch{}
+        // Fetch independent reads concurrently; previously every step waited
+        // for the previous DB round-trip before the playlist grid appeared.
+        const [meResult,playlistResult,importResult]=await Promise.all([
+          fetch('/api/me'),fetch('/api/user/playlists'),fetch('/api/user/spotify-imports')]);
+        const me=await meResult.json();
+        if(!me.authenticated){place.textContent='Sign in to view your playlists.';return;}
+        if(!playlistResult.ok){place.textContent='Unable to load playlists.';return;}
+        const pls=(await playlistResult.json()).filter(p=>!!p.is_public===(section==='public'));
+        let imports=[];try{if(importResult.ok)imports=arr(await importResult.json());}catch{}
         const status=new Map(imports.map(item=>[item.playlist_id,item]));
         const grid=pls.map(p=>{const current=status.get(p.id),extra=current?.state==='draft'?`<span class="spotify-import-pending">Recreating · ${current.matched}/${current.total}${current.partial?'+':''} · ${current.missing} missing</span>`:'';
           return `<div class="tile sq pltile"><div class="covwrap"><a class="covlink" href="#userplaylist/${enc(p.id)}" aria-label="Open ${esc(p.name)}">${ownedPlaylistCover(p)}</a></div><a class="ttl" href="#userplaylist/${enc(p.id)}"><b>${esc(p.name)}</b><span class="muted">${plural((p.tracks||[]).length,"song")}</span>${extra}</a></div>`;
@@ -905,9 +909,12 @@ function renderPage() {
   }
   if(a==="userplaylist"){
     renderNav("user");renderSub("",null);const el=$("#list");el.innerHTML="Loading playlist…";
-    (async()=>{const r=await fetch("/api/user/playlists");if(!r.ok){el.textContent="Sign in required.";return;}const ps=await r.json();for(const candidate of ps)ownedPlaylistIndex.set(candidate.id,candidate);const p=ps.find(x=>x.id===dec(arg));if(!p){el.textContent="Playlist not found.";return;}
+    (async()=>{const playlistId=dec(arg);
+      const [r,rr]=await Promise.all([fetch('/api/user/playlists/'+enc(playlistId)),fetch('/api/user/peer-tracks?playlist_id='+enc(playlistId))]);
+      if(!r.ok){el.textContent=r.status===404?'Playlist not found.':'Sign in required.';return;}
+      const p=await r.json();ownedPlaylistIndex.set(p.id,p);
       const ids=(p.tracks||[]).map(ref=>typeof ref==='object'?(ref.ref||ref.track_id||ref.id):ref);
-      let savedRefs=[];try{const rr=await fetch('/api/user/peer-tracks');if(rr.ok)savedRefs=arr(await rr.json());}catch{}
+      let savedRefs=[];try{if(rr.ok)savedRefs=arr(await rr.json());}catch{}
       if(parse().a!=='userplaylist'||dec(parse().arg)!==p.id)return;
       const savedMap=new Map(savedRefs.map(t=>[t.id,t]));for(const id of ids){const t=savedMap.get(id);if(!t)continue;
         const direct=peerTrackLookup.get(registeredPeerOrigin(t.origin)+'|'+t.remote_id)||peerTrackLookup.get(t.origin+'|'+t.remote_id);

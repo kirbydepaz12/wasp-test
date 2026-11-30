@@ -378,6 +378,41 @@ async function refresh() {
   window.__tracks = await (await fetch("/api/tracks")).json().then((x) => (Array.isArray(x) ? x : [])).catch(() => []);
   renderSongs();
 }
+
+async function showTrackLocations(id,track){
+  document.getElementById('trackLocationDialog')?.remove();
+  const dlg=document.createElement('dialog');dlg.id='trackLocationDialog';dlg.className='track-location-dialog';
+  dlg.innerHTML=`<div class="track-location-content"><h2>Track locations</h2><p><b>${esc(track.title)}</b> · ${esc(track.artist||'Unknown artist')}</p><p class="muted" id="trackLocationMessage">Checking current folder inventory…</p><div id="trackLocationRows"></div><div class="form" style="justify-content:flex-end;margin-top:14px"><button type="button" class="btn" id="trackLocationClose">Close</button></div></div>`;
+  document.body.appendChild(dlg);dlg.querySelector('#trackLocationClose').onclick=()=>dlg.close();dlg.onclose=()=>dlg.remove();dlg.showModal();
+  try{
+    const response=await fetch('/api/admin/tracks/'+encodeURIComponent(id)+'/locations',{cache:'no-store'}),data=await response.json();
+    if(!response.ok)throw Error(data.error||'Unable to locate this track');
+    const rows=dlg.querySelector('#trackLocationRows');if(!rows)return;
+    rows.innerHTML=`<p class="muted">${data.playlist_references||0} playlist reference(s) · ${data.track.plays||0} plays · ${data.copies.length} indexed ${data.copies.length===1?'copy':'copies'}</p>`+
+      `<div style="overflow-x:auto"><table><thead><tr><th>Track record</th><th>Source / file location</th><th>Playback status</th></tr></thead><tbody>`+
+      data.copies.map(item=>`<tr><td><b>${esc(item.title||item.id)}</b><br><small class="muted">${esc(item.id)}${item.is_current?' · Selected record':''}</small></td><td><span class="muted">${esc(item.source)}</span><div class="track-location-path">${esc(item.path||'Path unavailable: run folder Refresh or SHA-256 scan')}</div></td><td>${item.availability==='available'?'<strong class="track-location-good">Available</strong>':item.availability==='missing'?'<strong class="track-location-bad">Missing / not indexed</strong>':'Not verified'}${item.status?`<small class="muted"> · ${esc(item.status)}</small>`:''}</td></tr>`).join('')+'</tbody></table></div>'+
+      `<p class="muted">${esc(data.note)}</p>`+
+      (data.copies.some(x=>x.is_current&&x.availability==='missing')?'<p class="muted">If the physical file still exists, use Music Folders → Refresh. If it was removed, a verified identical surviving copy can replace broken playlist references without deleting music or play history.</p>':'');
+    const absent=data.copies.find(x=>x.is_current&&x.source==='folder'&&x.availability==='missing');
+    const survivor=data.sha256&&data.copies.find(x=>!x.is_current&&x.source==='folder'&&x.availability==='available'&&x.sha256===data.sha256);
+    if(absent&&survivor&&data.playlist_references>0){
+      const button=document.createElement('button');button.type='button';button.className='btn ghost';
+      button.textContent='Repair playlist links using surviving copy';
+      rows.appendChild(button);
+      button.onclick=async()=>{
+        if(!confirm('Replace broken playlist references for this missing track with the verified SHA-256 identical survivor? No audio or listening history will be deleted.'))return;
+        button.disabled=true;
+        try{
+          const r=await post('/api/admin/tracks/'+encodeURIComponent(id)+'/repair-refs',{replace_with:survivor.id,confirm:'repair playlist references'});
+          const result=await r.json();if(!r.ok)throw Error(result.error||'Repair refused');
+          dlg.querySelector('#trackLocationMessage').textContent=`Repaired ${result.repaired} playlist reference(s). Reload the playlist to test playback.`;
+          await refresh();button.remove();
+        }catch(e){dlg.querySelector('#trackLocationMessage').textContent=e.message;button.disabled=false;}
+      };
+    }
+    dlg.querySelector('#trackLocationMessage').textContent='Container paths are shown for Docker mounts. Host paths may differ.';
+  }catch(error){if(dlg.querySelector('#trackLocationMessage'))dlg.querySelector('#trackLocationMessage').textContent=error.message;}
+}
 function renderSongs() {
   const all = (window.__tracks || []).filter((t) => !songQ || `${t.title} ${t.artist} ${albumName(t)}`.toLowerCase().includes(songQ));
   const pages = Math.max(1, Math.ceil(all.length / PAGE));
@@ -386,7 +421,7 @@ function renderSongs() {
   $("#count").textContent = all.length ? `(${from + 1}–${from + list.length} of ${all.length})` : "(0)";
   $("#rows").innerHTML = list.length ? list.map((t) => `<tr data-id="${t.id}">
     <td>${esc(t.title)}</td><td>${esc(artistLine(t))}</td><td>${esc(albumName(t) || "Single")}</td><td>${t.plays}</td>
-    <td style="white-space:nowrap"><button class="btn ghost" data-act="edit" ${small}>Edit</button>
+    <td style="white-space:nowrap"><button class="btn ghost" data-act="locate" ${small}>Location</button> <button class="btn ghost" data-act="edit" ${small}>Edit</button>
     <button class="btn danger" data-act="del" ${small}>Delete</button></td></tr>`).join("")
     : `<tr><td colspan="5" class="muted">${songQ ? "No songs match your search." : "No songs yet. Add some under Add music."}</td></tr>`;
   $("#pager").innerHTML = pages > 1 ? pagerHtml(page, pages) : "";
@@ -410,8 +445,15 @@ $("#songQ").addEventListener("input", (e) => { songQ = e.target.value.trim().toL
 $("#rows").addEventListener("click", async (e) => {
   const b = e.target.closest("button"); if (!b) return;
   const id = b.closest("tr").dataset.id, t = window.__tracks.find((x) => x.id === id);
+  if (b.dataset.act === "locate") {
+    await showTrackLocations(id,t);return;
+  }
   if (b.dataset.act === "del") {
-    if (confirm(`Delete "${t.title}"? This removes the file and takes it out of every playlist.`)) { await fetch("/api/admin/tracks/" + id, { method: "DELETE" }); refresh(); loadPlaylists(); }
+    if (id.startsWith('folder-')) {alert('This is an indexed folder track. Its file is not a WASP upload and cannot be deleted here. Open Location to check availability, or use Duplicate management for eligible exact duplicates.');return;}
+    if (confirm(`Delete "${t.title}"? This removes the managed upload and cannot be undone.`)) {
+      const r=await fetch('/api/admin/tracks/'+encodeURIComponent(id),{method:'DELETE'}),j=await r.json().catch(()=>({}));
+      if(!r.ok){alert(j.error||'Delete was refused');return;}await refresh();await loadPlaylists();
+    }
   } else {
     const title = prompt("Title", t.title); if (title === null) return;
     const artist = prompt('Artist(s). Separate several artists with ";". Add a ";" at the end to keep a comma inside one name.', artistsOf(t).join("; ")); if (artist === null) return;

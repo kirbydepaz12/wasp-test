@@ -20,7 +20,7 @@ import {dmxAdminApi,pushPendingDmx} from "./dmx-push.js";
 // Storage: R2 (mp3 files + artwork, binding MUSIC) and D1 (library, playlists, reactions, admin hash, sessions, binding DB).
 
 // Salted PBKDF2 hash of the first-time admin password. Change it from the admin page after first login.
-const BUILD_VERSION = "18.4.0c";
+const BUILD_VERSION = "18.4.0d";
 const BUILD_LABEL = "Duplicate scan reset hotfix";
 const DEFAULT_SALT = "9756e918a7545f9eec461ee48491018a";
 const DEFAULT_HASH = "539db4ea2054366abc97375b551b16c115622e1a89b8f9cf75cea28345c6ba26";
@@ -1094,14 +1094,58 @@ async function insertRowsInChunks(DB,table,cols,values){
   for(let i=0;i<values.length;i+=200){const part=values.slice(i,i+200);const extract=cols.map((_,j)=>`json_extract(value,'$[${j}]')`).join(',');
     await DB.prepare(`INSERT OR IGNORE INTO ${table}(${cols.join(',')}) SELECT ${extract} FROM json_each(?)`).bind(JSON.stringify(part)).run();}
 }
+
+// Docker's live folder catalogue, not the presence of a SQL track row, is
+// authoritative for whether a folder-backed recording can be streamed.
+// Null means the internal gateway could not be checked (not proof of absence).
+async function folderTrackAvailability(env,ids){
+  const chosen=[...new Set(ids.filter(id=>/^folder-[a-f0-9]{40}$/.test(String(id))))];
+  const result={};
+  if(!chosen.length)return result;
+  if(env.WASP_RUNTIME!=='docker'||!env.SCANNER_SECRET)return null;
+  try{
+    for(let i=0;i<chosen.length;i+=100){
+      const response=await fetch('http://127.0.0.1:8788/_internal/track-availability',{
+        method:'POST',headers:{'content-type':'application/json','x-scanner-secret':env.SCANNER_SECRET},
+        body:JSON.stringify({ids:chosen.slice(i,i+100)}),signal:AbortSignal.timeout(10000)});
+      if(!response.ok)throw Error('Unable to read current folder index');
+      const data=await response.json();Object.assign(result,data.items||{});
+    }
+    return result;
+  }catch{return null;}
+}
+async function verifiedLocalRows(env,local){
+  const folders=local.filter(t=>/^folder-[a-f0-9]{40}$/.test(t.id)).map(t=>t.id);
+  const availability=await folderTrackAvailability(env,folders);
+  const available=[];
+  for(const row of local){
+    if(/^folder-[a-f0-9]{40}$/.test(row.id)){
+      // A SQL row can outlive the corresponding file. Use the live Docker
+      // scanner index rather than claiming the recording is playable.
+      if(availability?.[row.id]?.available!==true)continue;
+    }else if(typeof env.MUSIC?.head==='function'){
+      try{if(!(await env.MUSIC.head(row.id)))continue;}catch{continue;}
+    }
+    available.push(row);
+  }
+  return available;
+}
+async function verifiedLocalMatches(env,local,songs){
+  const byTitle=titleIndex(local),matches=[];
+  for(const song of songs){const rows=(byTitle.get(core(song.t))||[]).filter(row=>sourceMatch(row,song));matches.push(rows);}
+  const possible=[...new Map(matches.flat().map(row=>[row.id,row])).values()];
+  const eligible=new Set((await verifiedLocalRows(env,possible)).map(r=>r.id));
+  return matches.map(choices=>choices.find(row=>eligible.has(row.id))||null);
+}
 async function refreshSpotifyUserImport(env,imp,{fetchPeers=false,requestMissing=true}={}){
   const DB=env.DB;
   if(fetchPeers)await refreshSpotifyPeerCatalogue(env,{max:8});
   const songs=JSON.parse(imp.tracks_json||'[]');
   const {local,remote}=await spotifyImportCatalogue(DB);
-  const add=[],missing=[];let own=0,others=0;const localIndex=titleIndex(local),remoteIndex=titleIndex(remote);
+  const add=[],missing=[];let own=0,others=0;const remoteIndex=titleIndex(remote);
+  const localHits=await verifiedLocalMatches(env,local,songs);
   for(const [index,target] of songs.entries()){
-    const key=core(target.t);let hit=(localIndex.get(key)||[]).find(row=>sourceMatch(row,target)),source='local';
+    const key=core(target.t);let hit=localHits[index],source='local';
     if(!hit){hit=(remoteIndex.get(key)||[]).find(row=>sourceMatch(row,target));source='peer';}
     if(!hit){missing.push(target);continue;}
     const reference=source==='local'?hit.id:'peer:'+await sha256(hit.origin+'\n'+hit.remote_id);
@@ -1124,6 +1168,13 @@ async function refreshSpotifyUserImport(env,imp,{fetchPeers=false,requestMissing
     links.push([imp.playlist_id,item.ref,Number(imp.created_at)+item.index]);
   }
   await insertRowsInChunks(DB,'peer_track_refs',['ref','origin','remote_id','title','artist','album','duration','cover_url'],refs);
+  if(imp.state==='draft')for(const item of add){
+    if(item.source!=='local')continue;
+    // Only replace an automatically created slot. Never alter the user's
+    // manually added records or finalized Spotify imports.
+    await DB.prepare("DELETE FROM user_playlist_tracks WHERE playlist_id=? AND added_at=? AND track_id LIKE 'peer:%'")
+      .bind(imp.playlist_id,Number(imp.created_at)+item.index).run();
+  }
   await insertRowsInChunks(DB,'user_playlist_tracks',['playlist_id','track_id','added_at'],links);
   const pendingMissing=remaining?missing.filter(t=>remaining.has(songKey(t))):missing;
   if(requestMissing&&imp.state==='draft'&&pendingMissing.length)await createMissingSongRequests(env,pendingMissing,imp.user_id);
@@ -2704,7 +2755,11 @@ async function api(req, env, url, ctx) {
   if (path === "/api/user/peer-tracks" && m === "GET") {
     const auth = await sessionInfo(req, env);
     if (!auth || auth.role !== "user") return json({error:"Sign in required."},401);
-    const {results} = await DB.prepare("SELECT DISTINCT r.ref AS id, r.origin, r.remote_id, r.title, r.artist, r.album, r.duration, r.cover_url FROM peer_track_refs r JOIN user_playlist_tracks l ON l.track_id = r.ref JOIN user_playlists p ON p.id = l.playlist_id WHERE p.user_id = ?").bind(auth.user_id).all();
+    const playlistId=clean(url.searchParams.get('playlist_id'),100);
+    const sql=playlistId
+      ?"SELECT DISTINCT r.ref AS id, r.origin, r.remote_id, r.title, r.artist, r.album, r.duration, r.cover_url FROM peer_track_refs r JOIN user_playlist_tracks l ON l.track_id=r.ref JOIN user_playlists p ON p.id=l.playlist_id WHERE p.user_id=? AND p.id=?"
+      :"SELECT DISTINCT r.ref AS id, r.origin, r.remote_id, r.title, r.artist, r.album, r.duration, r.cover_url FROM peer_track_refs r JOIN user_playlist_tracks l ON l.track_id=r.ref JOIN user_playlists p ON p.id=l.playlist_id WHERE p.user_id=?";
+    const {results}=await (playlistId?DB.prepare(sql).bind(auth.user_id,playlistId):DB.prepare(sql).bind(auth.user_id)).all();
     return json(results);
   }
   if (path === "/api/peer-track-ref" && m === "POST") {
@@ -2722,7 +2777,7 @@ async function api(req, env, url, ctx) {
   }
   if (path === "/api/user-playlists" && m === "GET") {
     const { results } = await DB.prepare("SELECT p.id, p.name, p.user_id, u.username, p.created_at, p.is_public, p.cover_v, p.cover_mode FROM user_playlists p JOIN user_accounts u ON u.id = p.user_id WHERE p.is_public = 1 ORDER BY p.created_at DESC").all();
-    const links = (await DB.prepare("SELECT playlist_id, track_id FROM user_playlist_tracks ORDER BY added_at, rowid").all()).results;
+    const links = (await DB.prepare("SELECT l.playlist_id, l.track_id FROM user_playlist_tracks l JOIN user_playlists p ON p.id=l.playlist_id WHERE p.is_public=1 ORDER BY l.added_at,l.rowid").all()).results;
     const by = {}; for (const l of links) (by[l.playlist_id] ??= []).push(l.track_id);
     // Public playlists expose the real audio location for borrowed peer tracks.
     // Without this map, a peer:sha256 reference is meaningless on a different server.
@@ -3421,9 +3476,15 @@ async function api(req, env, url, ctx) {
     }
     if (path === "/api/user/playlists" && m === "GET") {
       const pls = (await DB.prepare("SELECT id, name, is_public, created_at, cover_v, cover_mode FROM user_playlists WHERE user_id = ? ORDER BY created_at DESC").bind(auth.user_id).all()).results;
-      const links = (await DB.prepare("SELECT playlist_id, track_id FROM user_playlist_tracks ORDER BY added_at, rowid").all()).results;
+      const links = (await DB.prepare("SELECT l.playlist_id, l.track_id FROM user_playlist_tracks l JOIN user_playlists p ON p.id=l.playlist_id WHERE p.user_id=? ORDER BY l.added_at,l.rowid").bind(auth.user_id).all()).results;
       const by = {}; for (const l of links) (by[l.playlist_id] ??= []).push(l.track_id);
       return json(pls.map(p => ({ ...p, tracks: by[p.id] || [], cover_url:p.cover_v && p.cover_mode!=="mosaic" ? `/art/user-playlist/${p.id}?v=${p.cover_v}` : null })));
+    }
+    if ((x=path.match(/^\/api\/user\/playlists\/([\w-]+)$/)) && m === 'GET') {
+      const p=await DB.prepare('SELECT id,name,is_public,created_at,cover_v,cover_mode FROM user_playlists WHERE id=? AND user_id=?').bind(x[1],auth.user_id).first();
+      if(!p)return json({error:'Playlist not found.'},404);
+      const tracks=(await DB.prepare('SELECT track_id FROM user_playlist_tracks WHERE playlist_id=? ORDER BY added_at,rowid').bind(p.id).all()).results.map(t=>t.track_id);
+      return json({...p,tracks,cover_url:p.cover_v&&p.cover_mode!=='mosaic'?`/art/user-playlist/${p.id}?v=${p.cover_v}`:null});
     }
     if (path === "/api/user/playlists" && m === "POST") {
       const b = await req.json().catch(() => ({})), name = clean(b.name, 80);
@@ -3576,16 +3637,20 @@ async function api(req, env, url, ctx) {
       const batchSize=Math.max(1,Math.min(5,Number(body?.limit)||3));
       // Use the same synced local/peer catalogue as the request matcher.
       const catalogue=await spotifyImportCatalogue(DB);
+      const selected=m==='GET'?[items[slot]]:items.slice(offset,offset+batchSize);
+      const eligibleTitles=new Set(selected.map(t=>core(t.title||t.t)));
+      const localCandidates=catalogue.local.filter(t=>eligibleTitles.has(core(t.title)));
+      const local=await verifiedLocalRows(env,localCandidates);
       if(m==='GET'){
         const q=clean(url.searchParams.get('q')||'',120).toLowerCase().trim();
-        if(!q)return json({items:recreateCandidates(items[slot],catalogue.local,catalogue.remote)});
-        const hits=[...catalogue.local,...catalogue.remote].filter(t=>(String(t.title||'')+' '+String(t.artist||'')).toLowerCase().includes(q)).slice(0,40);
+        if(!q)return json({items:recreateCandidates(items[slot],local,catalogue.remote)});
+        const hits=[...local,...catalogue.remote].filter(t=>(String(t.title||'')+' '+String(t.artist||'')).toLowerCase().includes(q)).slice(0,40);
         return json({items:hits.map(t=>({id:String(t.remote_id||t.id),origin:t.origin||'',source:t.origin?'peer':'local',title:t.title,artist:t.artist||'',duration:t.duration||0}))});
       }
       const matches=JSON.parse(row.matches_json||'{}'),review=[];
       for(let i=offset;i<Math.min(items.length,offset+batchSize);i++){
         if(matches[i])continue;
-        const result=autoRecreateMatch(items[i],catalogue.local,catalogue.remote);
+        const result=autoRecreateMatch(items[i],local,catalogue.remote);
         if(!result.match){review.push({slot:i,status:result.ambiguous?'ambiguous':'missing',candidates:result.candidates.slice(0,4)});continue;}
         const hit=result.match;
         const ref=hit.source==='peer'?'peer:'+await sha256(hit.origin+'\n'+hit.id):hit.id;
@@ -3610,6 +3675,7 @@ async function api(req, env, url, ctx) {
       const catalogue=await spotifyImportCatalogue(DB);
       const candidate=[...catalogue.local,...catalogue.remote].find(t=>String(t.origin||'')===origin&&String(t.remote_id||t.id)===id);
       if(!candidate)return json({error:'The selected track is not in an authorized local or synced peer catalogue.'},404);
+      if(!origin&&!(await verifiedLocalRows(env,[candidate])).length)return json({error:'This local track is not playable in the current storage location. Refresh its music folder and select a playable copy.'},409);
       const ref=origin?'peer:'+await sha256(origin+'\n'+id):id;
       if(Object.values(matches).includes(ref))return json({error:'This track is already assigned elsewhere in this draft.'},409);
       if(origin)await DB.prepare('INSERT OR IGNORE INTO peer_track_refs(ref,origin,remote_id,title,artist,album,duration,cover_url) VALUES(?,?,?,?,?,?,?,?)')
@@ -4482,6 +4548,73 @@ async function api(req, env, url, ctx) {
     await env.MUSIC.delete(`art/playlist/${x[1]}`);
     return json({ ok: true });
   }
+
+  // On-demand, administrator-only source inspection. Avoid exposing private
+  // storage paths in public /api/tracks or a per-page 20k-track response.
+  if((x=path.match(/^\/api\/admin\/tracks\/([\w-]+)\/locations$/)) && m==='GET'){
+    const id=x[1];
+    const row=await DB.prepare(`SELECT t.id,t.title,t.artist,t.album,t.hash,t.plays,f.sha256,f.source_path
+      FROM tracks t LEFT JOIN file_fingerprints f ON f.track_id=t.id WHERE t.id=?`).bind(id).first();
+    if(!row)return json({error:'Track record not found. Refresh the containing music folder to restore its index.'},404);
+    const sha=row.hash||row.sha256||'';
+    const copies=sha?(await DB.prepare(`SELECT t.id,t.title,t.artist,t.hash,f.sha256,f.source_path
+      FROM tracks t LEFT JOIN file_fingerprints f ON f.track_id=t.id
+      WHERE t.hash=? OR f.sha256=? ORDER BY t.id LIMIT 60`).bind(sha,sha).all()).results:[row];
+    const live=await folderTrackAvailability(env,copies.map(t=>t.id));
+    const results=[];
+    for(const item of copies){
+      const folder=item.id.startsWith('folder-'),info=live?.[item.id]||null;
+      let available=null;
+      if(folder){available=info?.available===true?true:(live?false:null);}
+      else if(typeof env.MUSIC?.head==='function'){
+        try{available=!!(await env.MUSIC.head(item.id));}catch{available=null;}
+      }
+      results.push({id:item.id,title:item.title,source:folder?'folder':'upload',
+        path:folder?(info?.path||item.source_path||''):`WASP-managed object: ${item.id}`,
+        availability:available===true?'available':available===false?'missing':'not-verified',
+        status:info?.status||'',sha256:item.hash||item.sha256||'',is_current:item.id===id});
+    }
+    const refs=await DB.prepare(`SELECT (SELECT COUNT(*) FROM playlist_tracks WHERE track_id=?)+
+      (SELECT COUNT(*) FROM user_playlist_tracks WHERE track_id=?) AS n`).bind(id,id).first();
+    return json({track:{id:row.id,title:row.title,artist:row.artist,album:row.album,plays:Number(row.plays)||0},
+      sha256:sha,copies:results,playlist_references:Number(refs?.n)||0,
+      verified_fingerprints:!!sha,note:sha?'Identical SHA-256 values are from the most recent fingerprint scan. Availability is checked separately.':'No SHA-256 fingerprint for this recording yet. Run the duplicate scan to compare other exact copies.'},
+      200,{'cache-control':'private, no-store'});
+  }
+
+  // Repair only playlist links to a missing folder track, using a surviving
+  // SHA-256 identical folder file. This never deletes audio, metadata, play
+  // history or user reactions. It refuses uncertain/stale fingerprints.
+  if((x=path.match(/^\/api\/admin\/tracks\/([\w-]+)\/repair-refs$/)) && m==='POST'){
+    const body=await req.json().catch(()=>({})),oldId=x[1],newId=clean(body.replace_with,100);
+    if(body.confirm!=='repair playlist references'||!/^folder-[a-f0-9]{40}$/.test(oldId)||
+        !/^folder-[a-f0-9]{40}$/.test(newId)||newId===oldId)return json({error:'Choose a different identical folder copy and confirm the repair.'},400);
+    if(env.WASP_RUNTIME!=='docker'||!env.SCANNER_SECRET)return json({error:'Folder repair is available only on the Docker music server.'},404);
+    const old=await DB.prepare('SELECT f.sha256,t.id FROM file_fingerprints f JOIN tracks t ON t.id=f.track_id WHERE f.track_id=?').bind(oldId).first();
+    const survivor=await DB.prepare('SELECT f.sha256,t.id FROM file_fingerprints f JOIN tracks t ON t.id=f.track_id WHERE f.track_id=?').bind(newId).first();
+    if(!old||!survivor||!old.sha256||old.sha256!==survivor.sha256)return json({error:'Both track records must have the same saved SHA-256. Run a duplicate scan and try again.'},409);
+    const live=await folderTrackAvailability(env,[oldId,newId]);
+    if(!live||live[oldId]?.available!==false||live[newId]?.available!==true)return json({error:'The original must be missing and the surviving copy must be available. Refresh the folder first if necessary.'},409);
+    let verified=false;
+    try{
+      const r=await fetch('http://127.0.0.1:8788/_internal/duplicate-survivor-verify',{
+        method:'POST',headers:{'content-type':'application/json','x-scanner-secret':env.SCANNER_SECRET},
+        body:JSON.stringify({id:newId,sha:old.sha256}),signal:AbortSignal.timeout(30000)});
+      verified=r.ok&&(await r.json())?.verified===true;
+    }catch{/* Fail closed; no catalogue changes. */}
+    if(!verified)return json({error:'The surviving file could not be verified against the original SHA-256. No links were changed.'},409);
+    const refs=await DB.prepare(`SELECT (SELECT COUNT(*) FROM user_playlist_tracks WHERE track_id=?)+
+      (SELECT COUNT(*) FROM playlist_tracks WHERE track_id=?) AS n`).bind(oldId,oldId).first();
+    if(!Number(refs?.n||0))return json({ok:true,repaired:0,note:'No playlist links to repair.'});
+    await DB.batch([
+      DB.prepare('UPDATE OR IGNORE user_playlist_tracks SET track_id=? WHERE track_id=?').bind(newId,oldId),
+      DB.prepare('DELETE FROM user_playlist_tracks WHERE track_id=?').bind(oldId),
+      DB.prepare('UPDATE OR IGNORE playlist_tracks SET track_id=? WHERE track_id=?').bind(newId,oldId),
+      DB.prepare('DELETE FROM playlist_tracks WHERE track_id=?').bind(oldId)
+    ]);
+    await touchCatalogue(DB);
+    return json({ok:true,repaired:Number(refs.n),old_id:oldId,new_id:newId},200,{'cache-control':'private, no-store'});
+  }
   if ((x = path.match(/^\/api\/admin\/tracks\/([\w-]+)\/cover$/)) && m === "PUT") {
     const t = await DB.prepare("SELECT artist, artists, album FROM tracks WHERE id = ?").bind(x[1]).first();
     const type = req.headers.get("content-type") || "";
@@ -4504,6 +4637,13 @@ async function api(req, env, url, ctx) {
   }
   if ((x = path.match(/^\/api\/admin\/tracks\/([\w-]+)$/))) {
     if (m === "DELETE") {
+      // A folder track ID belongs to the Docker scanner. Deleting its SQL row
+      // leaves the physical music file behind and breaks playlist playback.
+      // Never delete it via the ordinary uploaded-track control.
+      if(x[1].startsWith('folder-'))return json({error:'This track is scanned from a music folder. It cannot be removed here; use Music Folders → Refresh to restore missing index records, or review exact duplicates separately.'},409);
+      const used=await DB.prepare(`SELECT (SELECT COUNT(*) FROM user_playlist_tracks WHERE track_id=?)+
+        (SELECT COUNT(*) FROM playlist_tracks WHERE track_id=?) AS n`).bind(x[1],x[1]).first();
+      if(Number(used?.n||0)>0)return json({error:'This recording is used by playlists. Replace those references before deleting the underlying upload.'},409);
       await env.MUSIC.delete([x[1], `art/track/${x[1]}`, `lyrics/${x[1]}`, `lyrics2/${x[1]}`]);
       await DB.batch([
         DB.prepare("DELETE FROM tracks WHERE id = ?").bind(x[1]),
