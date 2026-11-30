@@ -1,0 +1,1 @@
+Three-line patch against stock WASP v18.4 docker-compose.yml. Apply with `git apply WASP-v18.4-ZimaOS-compose-paths-only.patch` from repository root (or manually update three fallbacks). Does not include personal SSD locations. Explicit Portainer stack variables override defaults. No full application source is included.
