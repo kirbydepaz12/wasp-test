@@ -20,7 +20,7 @@ import {dmxAdminApi,pushPendingDmx} from "./dmx-push.js";
 // Storage: R2 (mp3 files + artwork, binding MUSIC) and D1 (library, playlists, reactions, admin hash, sessions, binding DB).
 
 // Salted PBKDF2 hash of the first-time admin password. Change it from the admin page after first login.
-const BUILD_VERSION = "18.4.0a";
+const BUILD_VERSION = "18.4.0b";
 const BUILD_LABEL = "Duplicate scan reset hotfix";
 const DEFAULT_SALT = "9756e918a7545f9eec461ee48491018a";
 const DEFAULT_HASH = "539db4ea2054366abc97375b551b16c115622e1a89b8f9cf75cea28345c6ba26";
@@ -4336,7 +4336,8 @@ async function api(req, env, url, ctx) {
     return json({groups:groups.map(g=>({...g,items:entries.filter(e=>e.sha===g.sha).map(item=>{
       const eligible=Number(g.qty)>1&&Number(item.plays||0)===0&&Number(item.references_count||0)===0;
       const writable=item.source==='folder'&&env.WASP_RUNTIME==='docker'&&writableRoots.some(root=>item.source_path?.startsWith(root+'/'));
-      return {...item,can_delete:eligible&&(item.source==='upload'||writable),reason:!eligible?'Last copy, played or referenced':item.source==='folder'&&!writable?'Read-only mount; enable explicit writable cleanup in Docker':null};
+      const reason=Number(g.qty)<=1?'Last copy is protected':Number(item.plays||0)>0?'Cannot delete: this track has listening history':Number(item.references_count||0)>0?'Cannot delete: track is referenced by a playlist':item.source==='folder'&&!writable?'Read-only or not authorized: mount folder read/write AND set WASP_DUPLICATE_WRITABLE_ROOTS':null;
+      return {...item,can_delete:eligible&&(item.source==='upload'||writable),reason};
     })})),duplicate_count:summary?.duplicates||0,duplicate_groups:summary?.groups||0,status:status?JSON.parse(status):{state:"not_run"},note:"Only eligible, unused web-uploaded duplicates can be deleted. /music is mounted read-only."});
   }
   if((x=path.match(/^\/api\/admin\/duplicates\/folder-(?<hashid>[a-f0-9]{40})$/)) && m==='DELETE'){

@@ -104,7 +104,7 @@
       </div>
       <div class="card">
         <h2>Exact duplicates <span id="duplicateCount">0</span></h2>
-        <p class="muted">Only identical SHA-256 fingerprints are grouped. Managed web uploads may be eligible for deletion if unreferenced and unplayed. Original /music files are never deleted.</p>
+        <p class="muted">Only identical SHA-256 fingerprints are grouped. Delete is available only for unplayed, unreferenced copies in authorized writable storage, and WASP protects the last copy. The default /music folder is never deleted. Disabled buttons explain why.</p>
         <div id="duplicateList">Open this page to review duplicate groups.</div>
         <p class="msg" id="duplicateMsg" role="status"></p>
       </div>
@@ -758,6 +758,6 @@
     <div class="form" style="justify-content:flex-end"><button class="btn ghost" type="button" id="cCancel">Cancel</button><button class="btn danger solid" id="cGo" type="submit" disabled>Delete everything</button></div>
   </form>
 </dialog>
-<script type="module" src="/admin.js?v=18.4.0a"></script>
+<script type="module" src="/admin.js?v=18.4.0b"></script>
 </body>
 </html>

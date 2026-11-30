@@ -9,11 +9,16 @@ import {createPeerRelay} from './peer-relay.mjs';
 import {folderFallbackCover} from './folder-art.mjs';
 import {unchanged,loadFileIndex,saveFileIndex} from './file-index-cache.mjs';
 import {createOfflineMetadata} from './offline-metadata.mjs';
-import {validMusicRoot,verifyMusicRoot,readMusicRoots,saveMusicRoots,combinedMusicRoots} from './music-folders.mjs';
+import {validMusicRoot,verifyMusicRoot,readMusicRoots,saveMusicRoots,combinedMusicRoots,optionalDmxDownloadsRoot} from './music-folders.mjs';
 import {deleteVerifiedFolderDuplicate,allowedDuplicateRoots} from './duplicate-cleanup.mjs';
 import {isIP} from 'node:net';
 
 const baseRoots=(process.env.MUSIC_SCAN_PATHS||'/music').split(',').map(x=>x.trim()).filter(Boolean);
+const dmxDownloadMount=await optionalDmxDownloadsRoot();
+if(dmxDownloadMount&&!baseRoots.includes(dmxDownloadMount)){
+  baseRoots.push(dmxDownloadMount);
+  console.info('WASP: optional DMX-WASP downloads bind mount detected; scanning read-only:',dmxDownloadMount);
+}
 let extraRoots=await readMusicRoots();
 const activeRoots=()=>combinedMusicRoots(baseRoots,extraRoots);
 const port=Number(process.env.GATEWAY_PORT||8788), worker='http://127.0.0.1:8787';

@@ -8,7 +8,7 @@ export function validMusicRoot(value){
   const s=value.trim();
   if(s.length>180||!s.startsWith('/')||s.includes('\\')||/\s/.test(s)||s.includes('\0')||s.includes('//')||s.endsWith('/')||s==='/'||!/^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(s))return '';
   // Do not scan internal app configuration, system trees, secrets or upload storage.
-  if(!(/^\/music[\w-]*(?:\/[\w-]+)*$/.test(s)||/^\/dmx-(?:auto|manual)(?:\/[\w-]+)*$/.test(s)||/^\/mnt\/music[\w-]*(?:\/[\w-]+)*$/.test(s)||/^\/media\/music[\w-]*(?:\/[\w-]+)*$/.test(s)))return '';
+  if(!(/^\/music[\w-]*(?:\/[\w-]+)*$/.test(s)||/^\/dmx-(?:auto|manual)(?:\/[\w-]+)*$/.test(s)||/^\/mnt\/music[\w-]*(?:\/[\w-]+)*$/.test(s)||/^\/media\/music[\w-]*(?:\/[\w-]+)*$/.test(s)||s==='/dmx-wasp-downloads'))return '';
   return path.posix.normalize(s);
 }
 export async function verifyMusicRoot(input,{fsApi=fs}={}){
@@ -39,3 +39,11 @@ export async function saveMusicRoots(roots,file=REGISTRY_PATH){
   try{await fs.rename(tmp,file)}finally{await fs.unlink(tmp).catch(()=>{})}
 }
 export function combinedMusicRoots(base,additional){return [...new Set([...base,...additional])];}
+
+// The optional DMX-WASP downloads source is indexed read-only only when the
+// administrator has bound the actual folder into this Docker container.
+// Never infer or create a host mount from inside the WASP application.
+export async function optionalDmxDownloadsRoot({fsApi=fs}={}){
+  try{return await verifyMusicRoot('/dmx-wasp-downloads',{fsApi});}
+  catch{return '';}
+}
